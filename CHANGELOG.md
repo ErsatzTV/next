@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Fixed
+- AMF: fix VP9 streams hanging with some AMD drivers (e.g. Raven Ridge APUs)
+  - VP9 is now decoded in software on these GPUs
 
 ## [0.2.8] - 2026-11-25
 ### Fixed

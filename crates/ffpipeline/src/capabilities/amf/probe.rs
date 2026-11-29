@@ -1,23 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use libamf_sys::{
-    AMF_ACCEL_GPU, AMF_ACCEL_HARDWARE, AMF_ACCEL_NOT_SUPPORTED, AMF_ACCEL_SOFTWARE,
-    AMF_FULL_VERSION, AMF_OK, AMF_SURFACE_NV12, AMF_SURFACE_P010, AMF_VARIANT_INT64,
+    AMF_ACCEL_GPU, AMF_ACCEL_HARDWARE, AMF_ACCEL_NOT_SUPPORTED, AMF_ACCEL_SOFTWARE, AMF_EOF,
+    AMF_FULL_VERSION, AMF_MEMORY_HOST, AMF_NEED_MORE_INPUT, AMF_OK, AMF_REPEAT, AMF_SURFACE_NV12,
+    AMF_SURFACE_P010, AMF_VARIANT_BOOL, AMF_VARIANT_INT64, AMF_VIDEO_DECODER_SURFACE_COPY,
     AMF_VIDEO_ENCODER_AV1_CAP_BFRAMES, AMF_VIDEO_ENCODER_AV1_CAP_MAX_LEVEL,
     AMF_VIDEO_ENCODER_AV1_CAP_MAX_PROFILE, AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH,
     AMF_VIDEO_ENCODER_AV1_PROFILE, AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN,
     AMF_VIDEO_ENCODER_CAP_BFRAMES, AMF_VIDEO_ENCODER_CAP_MAX_LEVEL,
     AMF_VIDEO_ENCODER_CAP_MAX_PROFILE, AMF_VIDEO_ENCODER_HEVC_CAP_MAX_LEVEL,
     AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE, AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
-    AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10, AMFCaps, AMFComponent,
-    AMFContext, AMFContext1, AMFFactory, AMFIOCaps, AMFVariantStruct, AMFVideoConverter,
-    AMFVideoDecoderHW_AV1, AMFVideoDecoderHW_H265_HEVC, AMFVideoDecoderHW_H265_MAIN10,
-    AMFVideoDecoderHW_VP9, AMFVideoDecoderHW_VP9_10BIT, AMFVideoDecoderUVD_H264_AVC,
-    AMFVideoEncoder_AV1, AMFVideoEncoder_HEVC, AMFVideoEncoderVCE_AVC, AmfInterface, AmfLib,
-    IID_AMFContext1, amf_memory_type_name, amf_result_name, amf_surface_format_name,
-    amf_version_parts, wide,
+    AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10, AMFBuffer, AMFCaps,
+    AMFComponent, AMFContext, AMFContext1, AMFData, AMFFactory, AMFIOCaps, AMFVariantStruct,
+    AMFVideoConverter, AMFVideoDecoderHW_AV1, AMFVideoDecoderHW_H265_HEVC,
+    AMFVideoDecoderHW_H265_MAIN10, AMFVideoDecoderHW_VP9, AMFVideoDecoderHW_VP9_10BIT,
+    AMFVideoDecoderUVD_H264_AVC, AMFVideoEncoder_AV1, AMFVideoEncoder_HEVC, AMFVideoEncoderVCE_AVC,
+    AmfInterface, AmfLib, IID_AMFContext1, amf_memory_type_name, amf_result_name,
+    amf_surface_format_name, amf_version_parts, wide,
 };
 
 use crate::capabilities::amf::{
@@ -38,6 +40,18 @@ const DECODERS: &[(VideoFormat, &str, &[u8])] = &[
     (VideoFormat::Vp9, AMFVideoDecoderHW_VP9_10BIT, &[10]),
     (VideoFormat::Av1, AMFVideoDecoderHW_AV1, &[8, 10]),
 ];
+
+/// 128x128 grey libvpx keyframes
+const VP9_KEYFRAME_8BIT: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x00, 0x07, 0xf0, 0x07, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x19, 0x70, 0x00,
+    0x00, 0x30, 0x60, 0x00, 0x00, 0x66, 0x42, 0xca, 0x7d, 0xfc, 0x00,
+];
+const VP9_KEYFRAME_10BIT: &[u8] = &[
+    0x92, 0x49, 0x83, 0x42, 0x00, 0x03, 0xf8, 0x03, 0xfb, 0x00, 0x1c, 0x12, 0x0e, 0x0c, 0xb8, 0x00,
+    0x00, 0x18, 0x60, 0x00, 0x00, 0x66, 0x42, 0xca, 0x7d, 0xfc, 0x00,
+];
+const VP9_KEYFRAME_SIZE: i32 = 128;
+const DECODE_TRIAL_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct EncoderProps {
     max_profile: &'static str,
@@ -454,6 +468,24 @@ unsafe fn set_int64_property(component: &Owned<AMFComponent>, name: &str, value:
     }
 }
 
+unsafe fn set_bool_property(component: &Owned<AMFComponent>, name: &str, value: bool) -> bool {
+    unsafe {
+        let wide_name = wide(name);
+        let mut variant = AMFVariantStruct::empty();
+        variant.r#type = AMF_VARIANT_BOOL;
+        variant.value.boolValue = u8::from(value);
+        let result =
+            ((*(*component.0).pVtbl).SetProperty)(component.0, wide_name.as_ptr(), variant);
+        if result != AMF_OK {
+            log::trace!(
+                "[amf] SetProperty({name}={value}) failed: {}",
+                amf_result_name(result)
+            );
+        }
+        result == AMF_OK
+    }
+}
+
 /// ffmpeg exchanges NV12 for 8-bit and P010 for 10-bit with the amf codecs
 fn surface_for_bit_depth(bit_depth: u8) -> Option<AmfSurfaceFormat> {
     match bit_depth {
@@ -484,7 +516,121 @@ unsafe fn probe_decoder(
         let Some(caps) = get_caps(id, &component) else {
             return Vec::new();
         };
-        bit_depths(&io_formats(id, &caps, Side::Output), candidates)
+        let depths = bit_depths(&io_formats(id, &caps, Side::Output), candidates);
+        if id == AMFVideoDecoderHW_VP9 || id == AMFVideoDecoderHW_VP9_10BIT {
+            depths
+                .into_iter()
+                .filter(|bd| trial_decode_copy(factory, context, id, *bd))
+                .collect()
+        } else {
+            depths
+        }
+    }
+}
+
+/// next decodes with copy_output, and some runtimes list VP9 decode but fail every
+/// copy (Raven Ridge, driver 31.0.21927: QueryOutput returns AMF_DIRECTX_FAILED)
+unsafe fn trial_decode_copy(
+    factory: *mut AMFFactory,
+    context: *mut AMFContext,
+    id: &str,
+    bit_depth: u8,
+) -> bool {
+    unsafe {
+        let started = Instant::now();
+        let (surface, keyframe) = match bit_depth {
+            8 => (AMF_SURFACE_NV12, VP9_KEYFRAME_8BIT),
+            10 => (AMF_SURFACE_P010, VP9_KEYFRAME_10BIT),
+            _ => return false,
+        };
+        let Some(component) = create_component(factory, context, id) else {
+            return false;
+        };
+        let ok = set_bool_property(&component, AMF_VIDEO_DECODER_SURFACE_COPY, true)
+            && decode_one(context, &component, id, surface, keyframe);
+        ((*(*component.0).pVtbl).Terminate)(component.0);
+        log::trace!(
+            "[amf] {id}: {bit_depth}-bit copy_output trial {} in {:.1} ms",
+            if ok { "decoded" } else { "failed" },
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        ok
+    }
+}
+
+unsafe fn decode_one(
+    context: *mut AMFContext,
+    component: &Owned<AMFComponent>,
+    id: &str,
+    surface: libamf_sys::AMF_SURFACE_FORMAT,
+    keyframe: &[u8],
+) -> bool {
+    unsafe {
+        let vtbl = &*(*component.0).pVtbl;
+        let result = (vtbl.Init)(component.0, surface, VP9_KEYFRAME_SIZE, VP9_KEYFRAME_SIZE);
+        if result != AMF_OK {
+            log::trace!("[amf] {id}: trial Init: {}", amf_result_name(result));
+            return false;
+        }
+
+        let mut buffer: *mut AMFBuffer = ptr::null_mut();
+        let result = ((*(*context).pVtbl).AllocBuffer)(
+            context,
+            AMF_MEMORY_HOST,
+            keyframe.len(),
+            &mut buffer,
+        );
+        if result != AMF_OK || buffer.is_null() {
+            log::trace!("[amf] {id}: trial AllocBuffer: {}", amf_result_name(result));
+            return false;
+        }
+        let buffer = Owned(buffer);
+        let native = ((*(*buffer.0).pVtbl).GetNative)(buffer.0).cast::<u8>();
+        if native.is_null() {
+            log::trace!("[amf] {id}: trial AllocBuffer returned no host memory");
+            return false;
+        }
+        ptr::copy_nonoverlapping(keyframe.as_ptr(), native, keyframe.len());
+
+        let result = (vtbl.SubmitInput)(component.0, buffer.0.cast::<AMFData>());
+        if !matches!(result, AMF_OK | AMF_NEED_MORE_INPUT | AMF_REPEAT) {
+            log::trace!("[amf] {id}: trial SubmitInput: {}", amf_result_name(result));
+            return false;
+        }
+        let result = (vtbl.Drain)(component.0);
+        if result != AMF_OK {
+            log::trace!("[amf] {id}: trial Drain: {}", amf_result_name(result));
+        }
+
+        let deadline = Instant::now() + DECODE_TRIAL_TIMEOUT;
+        loop {
+            let mut data: *mut AMFData = ptr::null_mut();
+            let result = (vtbl.QueryOutput)(component.0, &mut data);
+            if !data.is_null() {
+                AMFData::release(data);
+                // amfdec also keeps a frame returned with AMF_REPEAT
+                if matches!(result, AMF_OK | AMF_REPEAT) {
+                    return true;
+                }
+            }
+            match result {
+                AMF_OK | AMF_REPEAT | AMF_NEED_MORE_INPUT if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                AMF_OK | AMF_REPEAT | AMF_NEED_MORE_INPUT => {
+                    log::trace!("[amf] {id}: trial produced no frame in {DECODE_TRIAL_TIMEOUT:?}");
+                    return false;
+                }
+                AMF_EOF => {
+                    log::trace!("[amf] {id}: trial drained without a frame");
+                    return false;
+                }
+                _ => {
+                    log::trace!("[amf] {id}: trial QueryOutput: {}", amf_result_name(result));
+                    return false;
+                }
+            }
+        }
     }
 }
 
