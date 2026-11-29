@@ -139,10 +139,16 @@ pub fn amf_result_name(result: AMF_RESULT) -> String {
         AMF_NO_DEVICE => "AMF_NO_DEVICE",
         AMF_DIRECTX_FAILED => "AMF_DIRECTX_FAILED",
         AMF_OPENCL_FAILED => "AMF_OPENCL_FAILED",
+        AMF_EOF => "AMF_EOF",
+        AMF_REPEAT => "AMF_REPEAT",
+        AMF_INPUT_FULL => "AMF_INPUT_FULL",
         AMF_CODEC_NOT_SUPPORTED => "AMF_CODEC_NOT_SUPPORTED",
         AMF_SURFACE_FORMAT_NOT_SUPPORTED => "AMF_SURFACE_FORMAT_NOT_SUPPORTED",
         AMF_DECODER_NOT_PRESENT => "AMF_DECODER_NOT_PRESENT",
         AMF_ENCODER_NOT_PRESENT => "AMF_ENCODER_NOT_PRESENT",
+        AMF_DECODER_SURFACE_ALLOCATION_FAILED => "AMF_DECODER_SURFACE_ALLOCATION_FAILED",
+        AMF_DECODER_NO_FREE_SURFACES => "AMF_DECODER_NO_FREE_SURFACES",
+        AMF_NEED_MORE_INPUT => "AMF_NEED_MORE_INPUT",
         AMF_VULKAN_FAILED => "AMF_VULKAN_FAILED",
         _ => return format!("AMF_RESULT({result})"),
     };
@@ -310,6 +316,7 @@ pub const AMF_VIDEO_ENCODER_AV1_CAP_MAX_LEVEL: &str = "Av1MaxLevel";
 pub const AMF_VIDEO_ENCODER_AV1_CAP_BFRAMES: &str = "AV1BFrames";
 pub const AMF_VIDEO_ENCODER_AV1_CAP_NUM_OF_HW_INSTANCES: &str = "Av1CapNumOfHwInstances";
 pub const AMF_VIDEO_DECODER_CAP_NUM_OF_HW_INSTANCES: &str = "NumOfHwDecoderInstances";
+pub const AMF_VIDEO_DECODER_SURFACE_COPY: &str = "SurfaceCopy";
 
 pub const AMF_VIDEO_ENCODER_PROFILE_BASELINE: i64 = 66;
 pub const AMF_VIDEO_ENCODER_PROFILE_MAIN: i64 = 77;
@@ -542,7 +549,12 @@ pub struct AMFContextVtbl {
     pub GetGrallocDevice: AmfVtblFn,
     pub LockGralloc: AmfVtblFn,
     pub UnlockGralloc: AmfVtblFn,
-    pub AllocBuffer: AmfVtblFn,
+    pub AllocBuffer: unsafe extern "system" fn(
+        *mut AMFContext,
+        AMF_MEMORY_TYPE,
+        amf_size,
+        *mut *mut AMFBuffer,
+    ) -> AMF_RESULT,
     pub AllocSurface: AmfVtblFn,
     pub AllocAudioBuffer: AmfVtblFn,
     pub CreateBufferFromHostNative: AmfVtblFn,
@@ -673,14 +685,84 @@ pub struct AMFComponentVtbl {
     ) -> AMF_RESULT,
     pub ReInit: AmfVtblFn,
     pub Terminate: unsafe extern "system" fn(*mut AMFComponent) -> AMF_RESULT,
-    pub Drain: AmfVtblFn,
+    pub Drain: unsafe extern "system" fn(*mut AMFComponent) -> AMF_RESULT,
     pub Flush: AmfVtblFn,
-    pub SubmitInput: AmfVtblFn,
-    pub QueryOutput: AmfVtblFn,
+    pub SubmitInput: unsafe extern "system" fn(*mut AMFComponent, *mut AMFData) -> AMF_RESULT,
+    pub QueryOutput: unsafe extern "system" fn(*mut AMFComponent, *mut *mut AMFData) -> AMF_RESULT,
     pub GetContext: AmfVtblFn,
     pub SetOutputDataAllocatorCB: AmfVtblFn,
     pub GetCaps: unsafe extern "system" fn(*mut AMFComponent, *mut *mut AMFCaps) -> AMF_RESULT,
     pub Optimize: AmfVtblFn,
+}
+
+amf_interface!(AMFData, AMFDataVtbl);
+
+#[repr(C)]
+pub struct AMFDataVtbl {
+    // AMFInterface
+    pub Acquire: unsafe extern "system" fn(*mut AMFData) -> amf_long,
+    pub Release: unsafe extern "system" fn(*mut AMFData) -> amf_long,
+    pub QueryInterface: AmfVtblFn,
+    // AMFPropertyStorage
+    pub SetProperty: AmfVtblFn,
+    pub GetProperty: AmfVtblFn,
+    pub HasProperty: AmfVtblFn,
+    pub GetPropertyCount: AmfVtblFn,
+    pub GetPropertyAt: AmfVtblFn,
+    pub Clear: AmfVtblFn,
+    pub AddTo: AmfVtblFn,
+    pub CopyTo: AmfVtblFn,
+    pub AddObserver: AmfVtblFn,
+    pub RemoveObserver: AmfVtblFn,
+    // AMFData
+    pub GetMemoryType: AmfVtblFn,
+    pub Duplicate: AmfVtblFn,
+    pub Convert: AmfVtblFn,
+    pub Interop: AmfVtblFn,
+    pub GetDataType: AmfVtblFn,
+    pub IsReusable: AmfVtblFn,
+    pub SetPts: AmfVtblFn,
+    pub GetPts: AmfVtblFn,
+    pub SetDuration: AmfVtblFn,
+    pub GetDuration: AmfVtblFn,
+}
+
+amf_interface!(AMFBuffer, AMFBufferVtbl);
+
+#[repr(C)]
+pub struct AMFBufferVtbl {
+    // AMFInterface
+    pub Acquire: unsafe extern "system" fn(*mut AMFBuffer) -> amf_long,
+    pub Release: unsafe extern "system" fn(*mut AMFBuffer) -> amf_long,
+    pub QueryInterface: AmfVtblFn,
+    // AMFPropertyStorage
+    pub SetProperty: AmfVtblFn,
+    pub GetProperty: AmfVtblFn,
+    pub HasProperty: AmfVtblFn,
+    pub GetPropertyCount: AmfVtblFn,
+    pub GetPropertyAt: AmfVtblFn,
+    pub Clear: AmfVtblFn,
+    pub AddTo: AmfVtblFn,
+    pub CopyTo: AmfVtblFn,
+    pub AddObserver: AmfVtblFn,
+    pub RemoveObserver: AmfVtblFn,
+    // AMFData
+    pub GetMemoryType: AmfVtblFn,
+    pub Duplicate: AmfVtblFn,
+    pub Convert: AmfVtblFn,
+    pub Interop: AmfVtblFn,
+    pub GetDataType: AmfVtblFn,
+    pub IsReusable: AmfVtblFn,
+    pub SetPts: AmfVtblFn,
+    pub GetPts: AmfVtblFn,
+    pub SetDuration: AmfVtblFn,
+    pub GetDuration: AmfVtblFn,
+    // AMFBuffer
+    pub SetSize: AmfVtblFn,
+    pub GetSize: AmfVtblFn,
+    pub GetNative: unsafe extern "system" fn(*mut AMFBuffer) -> *mut c_void,
+    pub AddObserver_Buffer: AmfVtblFn,
+    pub RemoveObserver_Buffer: AmfVtblFn,
 }
 
 amf_interface!(AMFCaps, AMFCapsVtbl);
@@ -779,6 +861,8 @@ mod layout_tests {
         assert_eq!(size_of::<AMFComponentVtbl>(), 28 * PTR);
         assert_eq!(size_of::<AMFCapsVtbl>(), 16 * PTR);
         assert_eq!(size_of::<AMFIOCapsVtbl>(), 11 * PTR);
+        assert_eq!(size_of::<AMFDataVtbl>(), 23 * PTR);
+        assert_eq!(size_of::<AMFBufferVtbl>(), 28 * PTR);
     }
 
     #[test]
@@ -789,6 +873,11 @@ mod layout_tests {
         assert_eq!(offset_of!(AMFContext1Vtbl, InitVulkan), 58 * PTR);
         assert_eq!(offset_of!(AMFComponentVtbl, Init), 17 * PTR);
         assert_eq!(offset_of!(AMFComponentVtbl, GetCaps), 26 * PTR);
+        assert_eq!(offset_of!(AMFComponentVtbl, Drain), 20 * PTR);
+        assert_eq!(offset_of!(AMFComponentVtbl, SubmitInput), 22 * PTR);
+        assert_eq!(offset_of!(AMFComponentVtbl, QueryOutput), 23 * PTR);
+        assert_eq!(offset_of!(AMFContextVtbl, AllocBuffer), 43 * PTR);
+        assert_eq!(offset_of!(AMFBufferVtbl, GetNative), 25 * PTR);
         assert_eq!(offset_of!(AMFCapsVtbl, GetAccelerationType), 13 * PTR);
         assert_eq!(offset_of!(AMFIOCapsVtbl, GetFormatAt), 7 * PTR);
         assert_eq!(offset_of!(AMFTraceVtbl, GetResultText), 21 * PTR);
