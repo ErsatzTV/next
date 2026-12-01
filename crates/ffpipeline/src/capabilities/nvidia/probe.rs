@@ -13,9 +13,10 @@ use libnvidia_sys::cuvid::{
 use libnvidia_sys::nvenc::{
     NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_PARAM_VER, NV_ENC_CAPS_SUPPORT_10_BIT_ENCODE,
     NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
-    NV_ENC_CODEC_HEVC_GUID, NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
-    NV_ENC_SUCCESS, NV_ENCODE_API_FUNCTION_LIST_VER, NVENCAPI_VERSION, NvEncApiFunctionList,
-    NvEncCapsParam, NvEncGuid, NvEncOpenEncodeSessionExParams, NvencLib,
+    NV_ENC_CODEC_HEVC_GUID, NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_INVALID_VERSION,
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_SUCCESS, NV_ENCODE_API_FUNCTION_LIST_VER,
+    NVENCAPI_MAJOR_VERSION, NVENCAPI_MIN_DRIVER, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION,
+    NvEncApiFunctionList, NvEncCapsParam, NvEncGuid, NvEncOpenEncodeSessionExParams, NvencLib,
 };
 
 use crate::capabilities::nvidia::{EncoderCapability, NvidiaCapabilities};
@@ -188,7 +189,7 @@ impl NvidiaCapabilities {
 
         let cuda = load_cuda()?;
 
-        let device_uuid = unsafe {
+        let (device_uuid, encode_probe_error) = unsafe {
             let (device, device_uuid) = init_device(&cuda)?;
 
             let mut ctx: *mut c_void = std::ptr::null_mut();
@@ -204,12 +205,18 @@ impl NvidiaCapabilities {
                 log::warn!("libnvcuvid not available; skipping decode capability probe");
             }
 
-            let encoder = match NvencLib::load() {
-                Ok(nvenc) => probe_encode(&nvenc, ctx, &mut supported_encoders)
-                    .map(|(destroy, encoder)| (nvenc, destroy, encoder as usize)),
-                Err(_) => {
-                    log::warn!("libnvidia-encode not available; skipping encode capability probe");
-                    None
+            let (encoder, encode_probe_error) = match NvencLib::load() {
+                Ok(nvenc) => {
+                    let (handle, error) = probe_encode(&nvenc, ctx, &mut supported_encoders);
+                    (
+                        handle.map(|(destroy, encoder)| (nvenc, destroy, encoder as usize)),
+                        error,
+                    )
+                }
+                Err(e) => {
+                    let err = format!("libnvidia-encode not available: {e}");
+                    log::warn!("{err}; skipping encode capability probe");
+                    (None, Some(err))
                 }
             };
 
@@ -222,13 +229,14 @@ impl NvidiaCapabilities {
                 _active: active,
             });
 
-            device_uuid
+            (device_uuid, encode_probe_error)
         };
 
         Ok(NvidiaCapabilities {
             supported_decoders,
             supported_encoders,
             device_uuid,
+            encode_probe_error,
         })
     }
 
@@ -287,24 +295,62 @@ unsafe fn probe_encode(
     nvenc: &NvencLib,
     ctx: *mut c_void,
     supported: &mut HashMap<VideoFormat, EncoderCapability>,
-) -> Option<(NvEncDestroyFn, *mut c_void)> {
+) -> (Option<(NvEncDestroyFn, *mut c_void)>, Option<String>) {
     unsafe {
+        if let Some(get_max_version) = nvenc.nv_encode_api_get_max_supported_version {
+            let mut max_ver = 0u32;
+            let status = get_max_version(&mut max_ver);
+            if status != NV_ENC_SUCCESS {
+                let err = format!("NvEncodeAPIGetMaxSupportedVersion failed: {status:#010x}");
+                log::warn!("{err}");
+                return (None, Some(err));
+            }
+            if let Some(err) = check_driver_api_version(max_ver) {
+                log::warn!("{err}");
+                return (None, Some(err));
+            }
+        }
+
         let mut fn_list = NvEncApiFunctionList {
             version: NV_ENCODE_API_FUNCTION_LIST_VER,
             ..NvEncApiFunctionList::default()
         };
-        if (nvenc.nv_encode_api_create_instance)(&mut fn_list) != NV_ENC_SUCCESS {
-            return None;
+        let status = (nvenc.nv_encode_api_create_instance)(&mut fn_list);
+        if status != NV_ENC_SUCCESS {
+            let err = if status == NV_ENC_ERR_INVALID_VERSION {
+                format!(
+                    "NvEncodeAPICreateInstance rejected NVENC API {NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION}; NVIDIA driver {NVENCAPI_MIN_DRIVER} or newer is required"
+                )
+            } else {
+                format!("NvEncodeAPICreateInstance failed: {status:#010x}")
+            };
+            log::warn!("{err}");
+            return (None, Some(err));
         }
 
-        let open_session_ex = fn_list.nv_enc_open_encode_session_ex?;
-        let get_guid_count = fn_list.nv_enc_get_encode_guid_count?;
-        let get_guids = fn_list.nv_enc_get_encode_guids?;
         // TODO: get encode profile list and store in capabilities
-        let _get_profile_count = fn_list.nv_enc_get_encode_profile_guid_count?;
-        let _get_profiles = fn_list.nv_enc_get_encode_profile_guids?;
-        let get_encode_caps = fn_list.nv_enc_get_encode_caps?;
-        let destroy = fn_list.nv_enc_destroy_encoder?;
+        let (
+            Some(open_session_ex),
+            Some(get_guid_count),
+            Some(get_guids),
+            Some(_get_profile_count),
+            Some(_get_profiles),
+            Some(get_encode_caps),
+            Some(destroy),
+        ) = (
+            fn_list.nv_enc_open_encode_session_ex,
+            fn_list.nv_enc_get_encode_guid_count,
+            fn_list.nv_enc_get_encode_guids,
+            fn_list.nv_enc_get_encode_profile_guid_count,
+            fn_list.nv_enc_get_encode_profile_guids,
+            fn_list.nv_enc_get_encode_caps,
+            fn_list.nv_enc_destroy_encoder,
+        )
+        else {
+            let err = String::from("NVENC function list is incomplete");
+            log::warn!("{err}");
+            return (None, Some(err));
+        };
 
         let mut params = NvEncOpenEncodeSessionExParams {
             version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
@@ -319,69 +365,90 @@ unsafe fn probe_encode(
         let mut encoder: *mut c_void = std::ptr::null_mut();
         let status = open_session_ex(&mut params, &mut encoder);
         if status != NV_ENC_SUCCESS {
-            log::warn!("nvEncOpenEncodeSessionEx failed: {:#010x}", status);
-            return None;
+            let err = format!("nvEncOpenEncodeSessionEx failed: {status:#010x}");
+            log::warn!("{err}");
+            return (None, Some(err));
         }
 
         let mut count = 0u32;
         let status = get_guid_count(encoder, &mut count);
         if status != NV_ENC_SUCCESS {
-            log::warn!("nvEncGetEncodeGUIDCount failed: {:#010x}", status);
-            return Some((destroy, encoder));
+            let err = format!("nvEncGetEncodeGUIDCount failed: {status:#010x}");
+            log::warn!("{err}");
+            return (Some((destroy, encoder)), Some(err));
         }
 
         if count > 0 {
             let mut guids = vec![NvEncGuid::default(); count as usize];
             let mut actual = 0u32;
-            if get_guids(encoder, guids.as_mut_ptr(), count, &mut actual) == NV_ENC_SUCCESS {
-                for &guid in &guids[..actual.min(count) as usize] {
-                    if let Some(format) = match guid {
-                        NV_ENC_CODEC_H264_GUID => Some(VideoFormat::H264),
-                        NV_ENC_CODEC_HEVC_GUID => Some(VideoFormat::Hevc),
-                        NV_ENC_CODEC_AV1_GUID => Some(VideoFormat::Av1),
-                        _ => None,
-                    } {
-                        let bit_depths = if query_cap(
+            let status = get_guids(encoder, guids.as_mut_ptr(), count, &mut actual);
+            if status != NV_ENC_SUCCESS {
+                let err = format!("nvEncGetEncodeGUIDs failed: {status:#010x}");
+                log::warn!("{err}");
+                return (Some((destroy, encoder)), Some(err));
+            }
+            for &guid in &guids[..actual.min(count) as usize] {
+                if let Some(format) = match guid {
+                    NV_ENC_CODEC_H264_GUID => Some(VideoFormat::H264),
+                    NV_ENC_CODEC_HEVC_GUID => Some(VideoFormat::Hevc),
+                    NV_ENC_CODEC_AV1_GUID => Some(VideoFormat::Av1),
+                    _ => None,
+                } {
+                    // H.264 10-bit (Blackwell) needs SDK 13.0 in ffmpeg's h264_nvenc, newer
+                    // than the 12.1 headers ErsatzTV-ffmpeg builds against.
+                    let bit_depths = if guid != NV_ENC_CODEC_H264_GUID
+                        && query_cap(
                             encoder,
                             guid,
                             NV_ENC_CAPS_SUPPORT_10_BIT_ENCODE,
                             get_encode_caps,
                         ) {
-                            vec![8, 10]
-                        } else {
-                            vec![8]
-                        };
-
-                        let b_frame_ref_mode = query_cap(
-                            encoder,
-                            guid,
-                            NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE,
-                            get_encode_caps,
-                        );
-
-                        let max_b_frames = query_cap_value(
-                            encoder,
-                            guid,
-                            NV_ENC_CAPS_NUM_MAX_BFRAMES,
-                            get_encode_caps,
-                        )
-                        .max(0) as u32;
-
-                        supported.insert(
-                            format,
-                            EncoderCapability {
-                                bit_depths,
-                                b_frame_ref_mode,
-                                max_b_frames,
-                            },
-                        );
+                        vec![8, 10]
+                    } else {
+                        vec![8]
                     };
-                }
+
+                    let b_frame_ref_mode = query_cap(
+                        encoder,
+                        guid,
+                        NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE,
+                        get_encode_caps,
+                    );
+
+                    let max_b_frames = query_cap_value(
+                        encoder,
+                        guid,
+                        NV_ENC_CAPS_NUM_MAX_BFRAMES,
+                        get_encode_caps,
+                    )
+                    .max(0) as u32;
+
+                    supported.insert(
+                        format,
+                        EncoderCapability {
+                            bit_depths,
+                            b_frame_ref_mode,
+                            max_b_frames,
+                        },
+                    );
+                };
             }
         }
 
-        Some((destroy, encoder))
+        (Some((destroy, encoder)), None)
     }
+}
+
+/// `max_ver` is `NvEncodeAPIGetMaxSupportedVersion`'s `(major << 4) | minor`.
+fn check_driver_api_version(max_ver: u32) -> Option<String> {
+    let required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+    (max_ver < required).then(|| {
+        format!(
+            "driver supports NVENC API {}.{}, but {NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION} is required; NVIDIA driver {NVENCAPI_MIN_DRIVER} or newer is needed",
+            max_ver >> 4,
+            max_ver & 0xf,
+        )
+    })
 }
 
 unsafe fn query_cap(
@@ -433,6 +500,18 @@ mod tests {
 
     fn gate() -> &'static ProbeGate {
         Box::leak(Box::new(ProbeGate::new()))
+    }
+
+    #[test]
+    fn driver_api_version_check() {
+        let required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+        assert!(check_driver_api_version(required).is_none());
+        assert!(check_driver_api_version(required + 1).is_none());
+        assert!(check_driver_api_version(0xd0).is_none());
+
+        let err = check_driver_api_version(required - 1).unwrap();
+        assert!(err.contains(NVENCAPI_MIN_DRIVER), "{err}");
+        assert!(check_driver_api_version(0xb1).is_some());
     }
 
     #[test]

@@ -82,7 +82,7 @@
           }
         },
         "error": {
-          "description": "Why the accel isn't available, or `null`.",
+          "description": "Why the accel (or its encoder) isn't available, or `null`.",
           "type": [
             "string",
             "null"

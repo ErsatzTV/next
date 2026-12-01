@@ -67,7 +67,7 @@ pub struct AccelRuntime {
     /// Whether the channel can use this accel. `decode` and `encode` are empty unless it is
     /// `available`.
     pub status: AccelStatus,
-    /// Why the accel isn't available, or `null`.
+    /// Why the accel (or its encoder) isn't available, or `null`.
     pub error: Option<String>,
     /// The device probed: the VAAPI render node, or the AMF adapter (`<index>: <description>`, or
     /// the configured index when the probe failed). `null` for other accels.
@@ -291,10 +291,11 @@ fn probe_accel(config: &ChannelConfig, accel: &HardwareAccel, hwaccels: &[String
     });
 
     match probed {
-        Some(Ok((device, decode, encode))) => {
-            runtime.device = device.or(runtime.device);
-            runtime.decode = decode;
-            runtime.encode = encode;
+        Some(Ok(support)) => {
+            runtime.device = support.device.or(runtime.device);
+            runtime.decode = support.decode;
+            runtime.encode = support.encode;
+            runtime.error = support.error;
         }
         Some(Err(e)) => {
             runtime.status = AccelStatus::ProbeFailed;
@@ -334,13 +335,25 @@ fn bounded<T: Send + 'static>(
     rx.recv_timeout(timeout).ok()
 }
 
-fn support(accel: &PipelineAccel) -> (Option<String>, Vec<DecodeSupport>, Vec<EncodeSupport>) {
+struct AccelSupport {
+    device: Option<String>,
+    decode: Vec<DecodeSupport>,
+    encode: Vec<EncodeSupport>,
+    error: Option<String>,
+}
+
+fn support(accel: &PipelineAccel) -> AccelSupport {
     let device = match accel {
         PipelineAccel::Vaapi(vaapi) => Some(vaapi.device.clone()),
         PipelineAccel::Amf(amf) => amf
             .capabilities
             .adapter()
             .map(|a| format!("{}: {}", a.index, a.description)),
+        _ => None,
+    };
+
+    let error = match accel {
+        PipelineAccel::Cuda(cuda) => cuda.capabilities.encode_probe_error().map(str::to_string),
         _ => None,
     };
 
@@ -376,7 +389,12 @@ fn support(accel: &PipelineAccel) -> (Option<String>, Vec<DecodeSupport>, Vec<En
         })
         .collect();
 
-    (device, decode, encode)
+    AccelSupport {
+        device,
+        decode,
+        encode,
+        error,
+    }
 }
 
 /// ffprobe profile names. Only VAAPI's decode check uses the profile.
