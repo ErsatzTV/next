@@ -626,6 +626,7 @@ mod tests {
                     (VideoFormat::Hevc, encoder),
                 ]),
                 device_uuid: None,
+                encode_probe_error: None,
             },
             None,
         )

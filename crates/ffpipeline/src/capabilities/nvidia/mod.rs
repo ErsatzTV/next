@@ -52,6 +52,8 @@ pub struct NvidiaCapabilities {
     pub(crate) supported_decoders: HashMap<VideoFormat, Vec<u8>>,
     pub(crate) supported_encoders: HashMap<VideoFormat, EncoderCapability>,
     pub(crate) device_uuid: Option<[u8; 16]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) encode_probe_error: Option<String>,
 }
 
 impl NvidiaCapabilities {
@@ -93,5 +95,9 @@ impl NvidiaCapabilities {
 
     pub fn device_uuid(&self) -> Option<[u8; 16]> {
         self.device_uuid
+    }
+
+    pub fn encode_probe_error(&self) -> Option<&str> {
+        self.encode_probe_error.as_deref()
     }
 }

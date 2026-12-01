@@ -6,9 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Changed
+- NVIDIA: encode H.264 10-bit in software
+  - NVENC H.264 10-bit (Blackwell only) would raise the minimum NVIDIA driver to 570
+
 ### Fixed
 - AMF: fix VP9 streams hanging with some AMD drivers (e.g. Raven Ridge APUs)
   - VP9 is now decoded in software on these GPUs
+- NVIDIA: fix NVENC not being detected with drivers older than 550 (e.g. R535 GRID/vGPU)
+  - NVENC now requires driver 530.41 or newer (531.61 on Windows)
+  - When NVENC can't be used, `describe --probe` reports why in the accel's `error`
 
 ## [0.2.8] - 2026-11-25
 ### Fixed

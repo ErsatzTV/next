@@ -2,9 +2,16 @@ use std::ffi::c_void;
 
 use libloading::Library;
 
-const NVENCAPI_MAJOR_VERSION: u32 = 12;
-const NVENCAPI_MINOR_VERSION: u32 = 2;
+pub const NVENCAPI_MAJOR_VERSION: u32 = 12;
+pub const NVENCAPI_MINOR_VERSION: u32 = 1;
 pub const NVENCAPI_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
+
+// Must match the nv-codec-headers ErsatzTV-ffmpeg builds against; values from FFmpeg's
+// nvenc_print_driver_requirement.
+#[cfg(windows)]
+pub const NVENCAPI_MIN_DRIVER: &str = "531.61";
+#[cfg(not(windows))]
+pub const NVENCAPI_MIN_DRIVER: &str = "530.41.03";
 
 const fn nvencapi_struct_version(ver: u32) -> u32 {
     NVENCAPI_VERSION | (ver << 16) | (0x7 << 28)
@@ -20,6 +27,7 @@ pub const NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE: u32 = 43;
 
 pub const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 pub const NV_ENC_SUCCESS: i32 = 0;
+pub const NV_ENC_ERR_INVALID_VERSION: i32 = 15;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -105,6 +113,7 @@ pub struct NvEncCapsParam {
 pub struct NvencLib {
     _lib: Library,
     pub nv_encode_api_create_instance: unsafe extern "C" fn(*mut NvEncApiFunctionList) -> i32,
+    pub nv_encode_api_get_max_supported_version: Option<unsafe extern "C" fn(*mut u32) -> i32>,
 }
 
 impl NvencLib {
@@ -116,9 +125,14 @@ impl NvencLib {
         unsafe {
             let lib = Library::new(name)?;
             let nv_encode_api_create_instance = *lib.get(b"NvEncodeAPICreateInstance\0")?;
+            let nv_encode_api_get_max_supported_version = lib
+                .get(b"NvEncodeAPIGetMaxSupportedVersion\0")
+                .ok()
+                .map(|f| *f);
             Ok(Self {
                 _lib: lib,
                 nv_encode_api_create_instance,
+                nv_encode_api_get_max_supported_version,
             })
         }
     }

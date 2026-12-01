@@ -13,6 +13,7 @@ impl NvidiaCapabilities {
             supported_decoders: HashMap::new(),
             supported_encoders: HashMap::new(),
             device_uuid: None,
+            encode_probe_error: None,
         })
     }
 
