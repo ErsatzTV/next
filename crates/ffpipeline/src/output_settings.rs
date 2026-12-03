@@ -70,6 +70,7 @@ pub struct VideoTranscodeSettings {
 pub struct VideoFilterOptions {
     pub bwdif: BwdifOptions,
     pub bwdif_cuda: BwdifCudaOptions,
+    pub bwdif_vulkan: BwdifVulkanOptions,
     pub deinterlace_qsv: DeinterlaceQsvOptions,
     pub deinterlace_vaapi: DeinterlaceVaapiOptions,
     pub libplacebo: LibplaceboOptions,
@@ -98,6 +99,11 @@ pub struct DeinterlaceVaapiOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct BwdifCudaOptions {
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BwdifVulkanOptions {
     pub mode: Option<String>,
 }
 

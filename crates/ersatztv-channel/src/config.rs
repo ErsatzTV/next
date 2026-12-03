@@ -14,7 +14,7 @@ use crate::error::{ChannelError, IoContext};
 
 pub const SUPPORTED_SCHEMA: SchemaVersion = SchemaVersion {
     breaking: 1,
-    compatible: 6,
+    compatible: 7,
 };
 pub const SCHEMA: VersionedSchema =
     VersionedSchema::new("https://ersatztv.org/channel/version/", SUPPORTED_SCHEMA);
@@ -384,6 +384,9 @@ pub struct VideoFilterOptionsConfig {
     /// Options for the [`bwdif_cuda`](https://ffmpeg.org/ffmpeg-filters.html#bwdif_005fcuda)
     /// filter, used for CUDA deinterlacing.
     pub bwdif_cuda: Option<BwdifCudaOptions>,
+    /// Options for the [`bwdif_vulkan`](https://ffmpeg.org/ffmpeg-filters.html#bwdif_005fvulkan)
+    /// filter, used for Vulkan deinterlacing.
+    pub bwdif_vulkan: Option<BwdifVulkanOptions>,
     /// Options for the `deinterlace_qsv` filter, used for QSV deinterlacing. Run
     /// `ffmpeg -h filter=deinterlace_qsv` for its options.
     pub deinterlace_qsv: Option<DeinterlaceQsvOptions>,
@@ -427,6 +430,16 @@ pub struct BwdifOptions {
 #[serde(deny_unknown_fields)]
 pub struct BwdifCudaOptions {
     /// Value for the `bwdif_cuda` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`, `-`.
+    #[serde(default, deserialize_with = "deserialize_filter_option")]
+    #[schemars(regex(pattern = r"^[a-z0-9_.+-]+$"))]
+    pub mode: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BwdifVulkanOptions {
+    /// Value for the `bwdif_vulkan` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`,
+    /// `-`.
     #[serde(default, deserialize_with = "deserialize_filter_option")]
     #[schemars(regex(pattern = r"^[a-z0-9_.+-]+$"))]
     pub mode: Option<String>,
@@ -527,6 +540,9 @@ impl From<VideoFilterOptionsConfig> for ffpipeline::output_settings::VideoFilter
             },
             bwdif_cuda: ffpipeline::output_settings::BwdifCudaOptions {
                 mode: value.bwdif_cuda.and_then(|o| o.mode),
+            },
+            bwdif_vulkan: ffpipeline::output_settings::BwdifVulkanOptions {
+                mode: value.bwdif_vulkan.and_then(|o| o.mode),
             },
             deinterlace_qsv: ffpipeline::output_settings::DeinterlaceQsvOptions {
                 mode: value.deinterlace_qsv.and_then(|o| o.mode),
