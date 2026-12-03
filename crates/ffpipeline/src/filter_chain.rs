@@ -1,5 +1,5 @@
 use crate::ArgVec;
-use crate::accel::vaapi::LibplaceboPad;
+use crate::accel::LibplaceboPad;
 use crate::audio_filter::AudioFilter;
 use crate::ffmpeg_info::FfmpegInfo;
 use crate::hw_accel::{HardwareAccel, HwAccel};
@@ -387,15 +387,18 @@ impl FilterChain {
                 PipelineFilter::Audio(_) | PipelineFilter::Video(VideoFilter::Fps(_))
             )
         });
-        let Some(PipelineFilter::Video(VideoFilter::LibplaceboVaapi(libplacebo))) = previous else {
-            return false;
+        let slot = match previous {
+            Some(PipelineFilter::Video(VideoFilter::LibplaceboVaapi(l))) => &mut l.pad,
+            Some(PipelineFilter::Video(VideoFilter::LibplaceboVulkan(l))) => &mut l.pad,
+            _ => return false,
         };
-        if libplacebo.pad.is_some() {
+        if slot.is_some() {
             return false;
         }
 
-        libplacebo.pad = Some(LibplaceboPad { input, output });
+        *slot = Some(LibplaceboPad { input, output });
         state.size = output;
+        state.set_square_pixels();
         true
     }
 
@@ -1946,6 +1949,77 @@ mod tests {
         assert_eq!(
             video_args(&chain),
             ["libplacebo=format=nv12:shader_cache=cache/libplacebo/"]
+        );
+    }
+
+    fn resolve_vulkan(filters: Vec<VideoFilter>, size: FrameSize) -> Vec<String> {
+        let accel = HardwareAccel::Vulkan(crate::accel::vulkan::Vulkan {
+            capabilities: VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            },
+        });
+        let mut chain = FilterChain::new(filters.into_iter().map(PipelineFilter::Video).collect());
+        chain.resolve(
+            &ffmpeg_info_with_libplacebo(),
+            &Some(accel),
+            &VideoFilterOptions::default(),
+            &FrameState {
+                size,
+                ..sdr_state(FrameSurface::Vulkan, PixelFormat::Nv12)
+            },
+            &EncoderTarget {
+                surface: FrameSurface::Vulkan,
+                pixel_format: Some(PixelFormat::Nv12),
+                also_accepts: Vec::new(),
+            },
+        );
+        video_args(&chain)
+    }
+
+    #[test]
+    fn resolve_folds_scale_and_pad_into_libplacebo_on_vulkan() {
+        let scale: VideoFilter = ScaleFilter {
+            size: Some(FrameSize {
+                width: 1440,
+                height: 1080,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            input_is_anamorphic: false,
+            flags: None,
+        }
+        .into();
+        let args = resolve_vulkan(
+            vec![scale, pad_to_1080p()],
+            FrameSize {
+                width: 640,
+                height: 480,
+            },
+        );
+        assert_eq!(
+            args,
+            [
+                "libplacebo=w=1920:h=1080:pos_x=240:pos_y=0:pos_w=1440:pos_h=1080:fillcolor=black,setsar=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_pads_with_libplacebo_on_vulkan() {
+        let args = resolve_vulkan(
+            vec![pad_to_1080p()],
+            FrameSize {
+                width: 1920,
+                height: 800,
+            },
+        );
+        assert_eq!(
+            args,
+            [
+                "libplacebo=w=1920:h=1080:pos_x=0:pos_y=140:pos_w=1920:pos_h=800:fillcolor=black,setsar=1"
+            ]
         );
     }
 

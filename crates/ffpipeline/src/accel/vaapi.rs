@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::ArgVec;
+use crate::accel::LibplaceboPad;
 use crate::accel::opencl::{PadOpencl, TonemapOpencl};
 use crate::capabilities::opencl::OpenCLCapabilities;
 use crate::capabilities::vaapi::{EncodeEntrypoint, RateControlMode, VaapiCapabilities};
@@ -561,24 +562,6 @@ pub struct LibplaceboVaapi {
     pub(crate) pad: Option<LibplaceboPad>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LibplaceboPad {
-    pub(crate) input: FrameSize,
-    pub(crate) output: FrameSize,
-}
-
-impl LibplaceboPad {
-    fn as_options(&self) -> String {
-        // even, like pad=-1:-1
-        let x = ((self.output.width - self.input.width) / 2) & !1;
-        let y = ((self.output.height - self.input.height) / 2) & !1;
-        format!(
-            "w={}:h={}:pos_x={x}:pos_y={y}:pos_w={}:pos_h={}:fillcolor=black:",
-            self.output.width, self.output.height, self.input.width, self.input.height,
-        )
-    }
-}
-
 impl VideoFilterOp for LibplaceboVaapi {
     fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
         None
@@ -604,7 +587,7 @@ impl VideoFilterOp for LibplaceboVaapi {
     fn as_arg(&self) -> Option<String> {
         let (pad, setsar) = match &self.pad {
             // libplacebo sets SAR as if it stretched to w:h
-            Some(pad) => (pad.as_options(), ",setsar=1"),
+            Some(pad) => (format!("{}:", pad.as_options()), ",setsar=1"),
             None => (String::new(), ""),
         };
         Some(format!(
@@ -928,24 +911,6 @@ mod tests {
             matches!(&result, VideoFilter::Deinterlace(_)),
             "expected software Deinterlace (not promoted), got {:?}",
             result.as_arg()
-        );
-    }
-
-    #[test]
-    fn libplacebo_pad_offsets_snap_to_chroma_grid() {
-        let pad = LibplaceboPad {
-            input: FrameSize {
-                width: 1278,
-                height: 718,
-            },
-            output: FrameSize {
-                width: 1920,
-                height: 1080,
-            },
-        };
-        assert_eq!(
-            pad.as_options(),
-            "w=1920:h=1080:pos_x=320:pos_y=180:pos_w=1278:pos_h=718:fillcolor=black:"
         );
     }
 
