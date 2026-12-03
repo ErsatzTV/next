@@ -89,6 +89,9 @@ cargo test --package ersatztv-channel --test signals -- --ignored
 # VAAPI suite: override the render node / driver (defaults: /dev/dri/renderD128, auto-detect iHD/i965/radeonsi)
 ETV_TEST_VAAPI_DEVICE=/dev/dri/renderD129 ETV_TEST_VAAPI_DRIVER=iHD cargo test --package ffpipeline --test vaapi -- --ignored --test-threads 1
 
+# Vulkan suite: pick the device by index or name substring, like `vulkan_device` (default: same auto-selection as an unset `vulkan_device`)
+ETV_TEST_VULKAN_DEVICE=1 cargo test --package ffpipeline --test vulkan -- --ignored --test-threads 1
+
 # Run integration tests against the exact ffmpeg build CI/docker users get (test-runtime target in docker/Dockerfile).
 # Args: [suite ...] [filter ...] [-- libtest-args]; pass the GPU through as you would for the app image.
 docker build --target test-runtime -t next-test -f docker/Dockerfile .

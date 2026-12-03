@@ -2,12 +2,16 @@ mod common;
 
 use common::*;
 use ffpipeline::accel::vulkan::Vulkan;
-use ffpipeline::capabilities::vulkan::VulkanCapabilities;
+use ffpipeline::capabilities::vulkan::{VulkanCapabilities, VulkanDevice};
 use ffpipeline::ffmpeg_info::KnownHardwareAccel;
 use ffpipeline::hw_accel::HardwareAccel;
 
 fn probe() -> Option<HardwareAccel> {
-    let capabilities = VulkanCapabilities::probe().ok()?;
+    let device = std::env::var("ETV_TEST_VULKAN_DEVICE")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(|d| VulkanDevice::from(d.as_str()));
+    let capabilities = VulkanCapabilities::probe_device(device.as_ref()).ok()?;
     Some(HardwareAccel::Vulkan(Vulkan { capabilities }))
 }
 
