@@ -97,7 +97,6 @@ pub enum VideoFilter {
     CopyQsv(accel::qsv::CopyQsv),
     // Vulkan hardware filters
     ScaleVulkan(accel::vulkan::ScaleVulkan),
-    FormatVulkan(accel::vulkan::FormatVulkan),
     LibplaceboVulkan(accel::vulkan::LibplaceboVulkan),
     // VideoToolbox hardware filters
     ScaleVt(accel::video_toolbox::ScaleVt),

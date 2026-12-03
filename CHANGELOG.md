@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Fixed
+- Vulkan: fix transcodes that change bit depth
+- Vulkan: fix distorted scaling on NVIDIA GPUs
 
 ## [0.2.9] - 2026-12-01
 ### Changed

@@ -354,6 +354,14 @@ impl FilterChain {
             );
         }
 
+        for filter in &mut resolved {
+            if let PipelineFilter::Video(VideoFilter::LibplaceboVulkan(libplacebo)) = filter
+                && libplacebo.shader_cache.is_none()
+            {
+                libplacebo.shader_cache = filter_options.libplacebo.shader_cache_arg(ffmpeg_info);
+            }
+        }
+
         self.filters = resolved;
         self.surfaces = surfaces;
     }
@@ -642,8 +650,7 @@ impl FilterChain {
                 f,
                 PipelineFilter::Video(VideoFilter::LibplaceboCuda(_))
                     | PipelineFilter::Video(VideoFilter::LibplaceboVaapi(_))
-                    | PipelineFilter::Video(VideoFilter::LibplaceboVulkan(_))
-            )
+            ) || matches!(f, PipelineFilter::Video(VideoFilter::LibplaceboVulkan(l)) if l.tonemap)
         }) {
             self.filters
                 .retain(|f| !matches!(f, PipelineFilter::Video(VideoFilter::Dv5Workaround(_))));
@@ -680,7 +687,8 @@ impl FilterChain {
 
                 let fused = Self::try_fuse_cuda(&self.filters[i], &self.filters[j])
                     .or_else(|| Self::try_fuse_qsv(&self.filters[i], &self.filters[j]))
-                    .or_else(|| Self::try_fuse_amf(&self.filters[i], &self.filters[j]));
+                    .or_else(|| Self::try_fuse_amf(&self.filters[i], &self.filters[j]))
+                    .or_else(|| Self::try_fuse_vulkan(&self.filters[i], &self.filters[j]));
                 if let Some(fused) = fused {
                     self.filters[i] = fused;
                     self.filters.remove(j);
@@ -744,6 +752,18 @@ impl FilterChain {
         // CopyQsv must stay: without input state, VPP may be a passthrough.
         va.fuse(vb)
             .map(|fused| PipelineFilter::Video(VideoFilter::VppQsv(fused)))
+    }
+
+    fn try_fuse_vulkan(a: &PipelineFilter, b: &PipelineFilter) -> Option<PipelineFilter> {
+        let (
+            PipelineFilter::Video(VideoFilter::LibplaceboVulkan(va)),
+            PipelineFilter::Video(VideoFilter::LibplaceboVulkan(vb)),
+        ) = (a, b)
+        else {
+            return None;
+        };
+        va.fuse(vb)
+            .map(|fused| PipelineFilter::Video(VideoFilter::LibplaceboVulkan(fused)))
     }
 
     fn try_fuse_amf(a: &PipelineFilter, b: &PipelineFilter) -> Option<PipelineFilter> {
@@ -1877,6 +1897,10 @@ mod tests {
     fn ffmpeg_info_with_libplacebo() -> FfmpegInfo {
         FfmpegInfo {
             hwaccels: HashSet::from([KnownHardwareAccel::Vulkan.to_string()]),
+            video_filter_options: HashMap::from([(
+                KnownVideoFilter::LibPlacebo.to_string(),
+                HashSet::from([String::from("shader_cache")]),
+            )]),
             ..ffmpeg_info_with_filters(&[
                 KnownVideoFilter::LibPlacebo,
                 KnownVideoFilter::ScaleVulkan,
@@ -1884,6 +1908,45 @@ mod tests {
                 KnownVideoFilter::TonemapVaapi,
             ])
         }
+    }
+
+    #[test]
+    fn resolve_uses_shader_cache_for_vulkan_format_only_conversion() {
+        let accel = HardwareAccel::Vulkan(crate::accel::vulkan::Vulkan {
+            capabilities: VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            },
+        });
+        let ffmpeg_info = FfmpegInfo {
+            video_filter_options: HashMap::from([(
+                KnownVideoFilter::LibPlacebo.to_string(),
+                HashSet::from([String::from("shader_cache")]),
+            )]),
+            ..ffmpeg_info_with_libplacebo()
+        };
+        let mut options = VideoFilterOptions::default();
+        options.libplacebo.shader_cache = Some("cache/libplacebo".into());
+
+        let mut chain = FilterChain::new(Vec::new());
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(accel),
+            &options,
+            &sdr_state(FrameSurface::Vulkan, PixelFormat::P010),
+            &EncoderTarget {
+                surface: FrameSurface::Vulkan,
+                pixel_format: Some(PixelFormat::Nv12),
+                also_accepts: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            video_args(&chain),
+            ["libplacebo=format=nv12:shader_cache=cache/libplacebo/"]
+        );
     }
 
     fn libplacebo_tonemap(output_format: PixelFormat) -> VideoFilter {
@@ -1929,6 +1992,25 @@ mod tests {
         let result = vaapi_accel_with_libplacebo(false).best_filter(
             &libplacebo_tonemap(PixelFormat::Yuv420p),
             &ffmpeg_info_with_libplacebo(),
+            &hdr_vaapi_state(),
+            &VideoFilterOptions::default(),
+        );
+        assert!(
+            matches!(result, VideoFilter::TonemapOpencl(_)),
+            "{:?}",
+            result.as_arg()
+        );
+    }
+
+    #[test]
+    fn best_filter_skips_libplacebo_without_vulkan_import() {
+        let ffmpeg_info = FfmpegInfo {
+            video_filter_options: HashMap::new(),
+            ..ffmpeg_info_with_libplacebo()
+        };
+        let result = vaapi_accel_with_libplacebo(true).best_filter(
+            &libplacebo_tonemap(PixelFormat::Yuv420p),
+            &ffmpeg_info,
             &hdr_vaapi_state(),
             &VideoFilterOptions::default(),
         );

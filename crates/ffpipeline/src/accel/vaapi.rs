@@ -65,7 +65,7 @@ impl Vaapi {
                 .as_ref()
                 .is_some_and(|vk| vk.can_import_drm_prime())
             && ffmpeg_info.has_hw_accel(&KnownHardwareAccel::Vulkan)
-            && ffmpeg_info.has_video_filter(&KnownVideoFilter::LibPlacebo)
+            && ffmpeg_info.libplacebo_imports_vulkan()
             && ffmpeg_info.has_video_filter(&KnownVideoFilter::ScaleVulkan)
     }
 }
