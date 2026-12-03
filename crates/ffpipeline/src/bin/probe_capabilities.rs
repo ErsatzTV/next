@@ -7,7 +7,9 @@ use ffpipeline::capabilities::qsv::QsvCapabilities;
 use ffpipeline::capabilities::rkmpp::RkmppCapabilities;
 use ffpipeline::capabilities::vaapi::{RateControlMode, VaapiCapabilities};
 use ffpipeline::capabilities::videotoolbox::VideoToolboxCapabilities;
-use ffpipeline::capabilities::vulkan::{VulkanCapabilities, format_uuid};
+use ffpipeline::capabilities::vulkan::{
+    VulkanCapabilities, VulkanDevice, format_uuid, list_devices,
+};
 use ffpipeline::pipeline::{PixelFormat, VideoFormat};
 
 #[derive(Parser)]
@@ -35,7 +37,11 @@ enum Accel {
         driver: Option<String>,
     },
     VideoToolbox,
-    Vulkan,
+    Vulkan {
+        /// Index or part of the device name, like `vulkan_device`; default is the best GPU
+        #[arg(long)]
+        device: Option<String>,
+    },
     Opencl,
 }
 
@@ -131,7 +137,7 @@ fn main() -> std::process::ExitCode {
         Accel::Rkmpp => print_rkmpp(),
         Accel::Vaapi { device, driver } => print_vaapi(&device, driver.as_deref()),
         Accel::VideoToolbox => print_videotoolbox(),
-        Accel::Vulkan => print_vulkan(),
+        Accel::Vulkan { device } => print_vulkan(device.as_deref()),
         Accel::Opencl => print_opencl(),
     };
     if let Err(e) = result {
@@ -547,9 +553,21 @@ fn print_videotoolbox() -> Result<(), String> {
     Ok(())
 }
 
-fn print_vulkan() -> Result<(), String> {
-    let caps = VulkanCapabilities::probe().map_err(|e| e.to_string())?;
-    println!("=== Vulkan Video Capabilities ===");
+fn print_vulkan(device: Option<&str>) -> Result<(), String> {
+    println!("=== Vulkan Devices ===");
+    println!();
+    for d in list_devices().map_err(|e| e.to_string())? {
+        let default = if d.is_default { " (default)" } else { "" };
+        println!("  {}: {} [{}]{default}", d.index, d.name, d.device_type);
+    }
+    println!();
+
+    let device = device.map(VulkanDevice::from);
+    let caps = VulkanCapabilities::probe_device(device.as_ref()).map_err(|e| e.to_string())?;
+    println!(
+        "=== Vulkan Video Capabilities (device {}) ===",
+        caps.device_index()
+    );
     println!();
 
     print_decode_table(ALL_FORMATS, |f, bd| caps.can_decode(f, bd));

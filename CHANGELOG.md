@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 ### Added
 - Vulkan: pad in hardware with `libplacebo` filter
+- Vulkan: select the GPU with `normalization.video.vulkan_device` (channel config 0.1.6)
+  - `describe --probe` lists every Vulkan device
 
 ### Fixed
 - Vulkan: fix transcodes that change bit depth

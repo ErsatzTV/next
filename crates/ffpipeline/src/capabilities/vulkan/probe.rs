@@ -55,7 +55,9 @@ use libvulkan_sys::{
 };
 
 use crate::capabilities::vaapi::VaapiCapabilities;
-use crate::capabilities::vulkan::{VulkanCapabilities, format_uuid};
+use crate::capabilities::vulkan::{
+    VulkanCapabilities, VulkanDevice, VulkanDeviceInfo, format_uuid,
+};
 use crate::error::FFPipelineError;
 use crate::pipeline::VideoFormat;
 
@@ -142,9 +144,10 @@ impl CapsBuf {
 }
 
 #[derive(Clone, Copy)]
-enum DeviceTarget {
+enum DeviceTarget<'a> {
     /// Highest scoring device; its index is meaningful as `vulkan:{index}`
     Best,
+    Selected(&'a VulkanDevice),
     /// The device backing a CUDA device, which ffmpeg reaches via `vulkan=vk@nv`
     Nvidia([u8; 16]),
     /// Must be the device ffmpeg picks for `vulkan=vk@va`
@@ -167,6 +170,12 @@ struct VaapiDerive {
 impl VulkanCapabilities {
     pub fn probe() -> Result<VulkanCapabilities, FFPipelineError> {
         probe_target(DeviceTarget::Best)
+    }
+
+    pub fn probe_device(
+        device: Option<&VulkanDevice>,
+    ) -> Result<VulkanCapabilities, FFPipelineError> {
+        probe_target(device.map_or(DeviceTarget::Best, DeviceTarget::Selected))
     }
 
     /// Probe the Vulkan device that backs the CUDA device. `device_uuid` comes from
@@ -237,6 +246,26 @@ pub fn best_device_luid(vendor_id: u32) -> Result<Option<[u8; 8]>, FFPipelineErr
                 .filter(|(identity, _)| identity.vendor_id == vendor_id)
                 .max_by_key(|(identity, ext_names)| score(identity, ext_names));
             Ok(best.and_then(|(identity, _)| identity.device_luid))
+        })
+    }
+}
+
+pub fn list_devices() -> Result<Vec<VulkanDeviceInfo>, FFPipelineError> {
+    let vk = load()?;
+    unsafe {
+        with_instance(&vk, |instance| {
+            let (_, identities, extensions) = enumerate_devices(&vk, instance)?;
+            let best = select_device(DeviceTarget::Best, &identities, &extensions).ok();
+            Ok(identities
+                .iter()
+                .enumerate()
+                .map(|(i, identity)| VulkanDeviceInfo {
+                    index: i as u32,
+                    name: identity.name.clone(),
+                    device_type: device_type_name(identity.device_type),
+                    is_default: best == Some(i),
+                })
+                .collect())
         })
     }
 }
@@ -373,6 +402,33 @@ fn select_device(
             best.map(|(i, _)| i).ok_or_else(|| {
                 FFPipelineError::VulkanCapabilitiesError("no Vulkan GPU found".into())
             })
+        }
+        DeviceTarget::Selected(VulkanDevice::Index(index)) => {
+            let index = *index as usize;
+            if index < identities.len() {
+                Ok(index)
+            } else {
+                Err(FFPipelineError::VulkanCapabilitiesError(format!(
+                    "no Vulkan device {index}; found {}",
+                    identities.len()
+                )))
+            }
+        }
+        // same match as ffmpeg's find_device, so both pick the same device
+        DeviceTarget::Selected(VulkanDevice::Name(name)) => {
+            if name.is_empty() {
+                return Err(FFPipelineError::VulkanCapabilitiesError(
+                    "Vulkan device name cannot be empty".into(),
+                ));
+            }
+            identities
+                .iter()
+                .position(|identity| identity.name.contains(name.as_str()))
+                .ok_or_else(|| {
+                    FFPipelineError::VulkanCapabilitiesError(format!(
+                        "no Vulkan device name contains \"{name}\""
+                    ))
+                })
         }
         DeviceTarget::Nvidia(uuid) => identities
             .iter()
@@ -1012,5 +1068,26 @@ mod tests {
         let identities = [identity("llvmpipe", VK_PHYSICAL_DEVICE_TYPE_CPU)];
         let extensions = [video_extensions()];
         assert!(select_device(DeviceTarget::Best, &identities, &extensions).is_err());
+    }
+
+    #[test]
+    fn selected_device_overrides_best() {
+        let identities = [
+            identity("Quadro P620", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU),
+            identity(
+                "AMD Radeon Pro WX 3200 Series (RADV POLARIS12)",
+                VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            ),
+        ];
+        let extensions = [video_extensions(), HashSet::new()];
+        let select = |device: VulkanDevice| {
+            select_device(DeviceTarget::Selected(&device), &identities, &extensions)
+        };
+        assert_eq!(select(VulkanDevice::Index(1)).unwrap(), 1);
+        assert_eq!(select(VulkanDevice::from("WX 3200")).unwrap(), 1);
+        assert_eq!(select(VulkanDevice::from("P620")).unwrap(), 0);
+        assert!(select(VulkanDevice::Index(2)).is_err());
+        assert!(select(VulkanDevice::from("wx 3200")).is_err());
+        assert!(select(VulkanDevice::from("")).is_err());
     }
 }

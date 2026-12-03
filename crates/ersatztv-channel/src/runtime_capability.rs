@@ -3,6 +3,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use ffpipeline::capabilities;
+use ffpipeline::capabilities::vulkan::VulkanDevice;
 use ffpipeline::ffmpeg_info::FfmpegInfo;
 use ffpipeline::hw_accel::{HardwareAccel as PipelineAccel, HwAccel};
 use ffpipeline::pipeline::{EncodeFormat, PixelFormat};
@@ -69,8 +70,9 @@ pub struct AccelRuntime {
     pub status: AccelStatus,
     /// Why the accel (or its encoder) isn't available, or `null`.
     pub error: Option<String>,
-    /// The device probed: the VAAPI render node, or the AMF adapter (`<index>: <description>`, or
-    /// the configured index when the probe failed). `null` for other accels.
+    /// The device probed: the VAAPI render node, the AMF adapter (`<index>: <description>`, or
+    /// the configured index when the probe failed), or the Vulkan device (`<index>: <name>`, or
+    /// the configured value when the probe failed). `null` for other accels.
     pub device: Option<String>,
     /// The VAAPI driver probed, as a `normalization.video.vaapi_driver` value; `null` when libva
     /// selected it, and for other accels.
@@ -151,6 +153,7 @@ pub async fn probe(config: &ChannelConfig) -> Result<RuntimeCapability, ChannelE
         .into_iter()
         .flat_map(|accel| match accel {
             HardwareAccel::Vaapi => probe_vaapi(config, &hwaccels),
+            HardwareAccel::Vulkan => probe_vulkan(config, &hwaccels),
             _ => vec![probe_accel(config, &accel, &hwaccels)],
         })
         .collect();
@@ -231,6 +234,82 @@ fn probe_vaapi(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime>
             entries.push(entry);
         }
     }
+    entries
+}
+
+/// every device, to help pick `vulkan_device`
+fn probe_vulkan(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime> {
+    if !hwaccels.iter().any(|a| a == "vulkan") {
+        return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)];
+    }
+    let devices = match bounded(PROBE_TIMEOUT, capabilities::vulkan::list_devices) {
+        Some(Ok(devices)) => devices,
+        Some(Err(_)) => return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)],
+        None => {
+            return vec![AccelRuntime {
+                status: AccelStatus::Timeout,
+                error: Some(format!(
+                    "probe did not finish in {}s",
+                    PROBE_TIMEOUT.as_secs()
+                )),
+                ..unprobed(config, &HardwareAccel::Vulkan)
+            }];
+        }
+    };
+
+    let video = &config.normalization.video;
+    let configured_index = match video.vulkan_device.as_deref().map(VulkanDevice::from) {
+        None => devices.iter().find(|d| d.is_default),
+        Some(VulkanDevice::Index(index)) => devices.iter().find(|d| d.index == index),
+        Some(VulkanDevice::Name(name)) => (!name.is_empty())
+            .then(|| devices.iter().find(|d| d.name.contains(&name)))
+            .flatten(),
+    }
+    .map(|d| d.index);
+
+    // llvmpipe runs on the CPU
+    let gpus: Vec<_> = devices.iter().filter(|d| d.device_type != "cpu").collect();
+    if gpus.is_empty() && video.vulkan_device.is_none() {
+        return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)];
+    }
+
+    let mut entries = Vec::new();
+    let mut hung = false;
+    let mut probe_or_skip = |cfg: &ChannelConfig| {
+        let entry = if hung {
+            AccelRuntime {
+                status: AccelStatus::Skipped,
+                error: Some(String::from("an earlier Vulkan probe did not finish")),
+                ..unprobed(cfg, &HardwareAccel::Vulkan)
+            }
+        } else {
+            probe_accel(cfg, &HardwareAccel::Vulkan, hwaccels)
+        };
+        hung |= entry.status == AccelStatus::Timeout;
+        entry
+    };
+
+    let mut probed_configured = false;
+    for device in gpus {
+        let mut combo = config.clone();
+        combo.normalization.video.vulkan_device = Some(device.index.to_string());
+        let mut entry = probe_or_skip(&combo);
+        entry.device = Some(format!("{}: {}", device.index, device.name));
+        let is_configured = configured_index == Some(device.index);
+        probed_configured |= is_configured;
+        entry.configured = video.accel == Some(HardwareAccel::Vulkan) && is_configured;
+        entries.push(entry);
+    }
+
+    if video.vulkan_device.is_some() && !probed_configured {
+        let mut entry = probe_or_skip(config);
+        if let Some(device) = configured_index.and_then(|i| devices.iter().find(|d| d.index == i)) {
+            entry.device = Some(format!("{}: {}", device.index, device.name));
+        }
+        entry.configured = video.accel == Some(HardwareAccel::Vulkan);
+        entries.push(entry);
+    }
+
     entries
 }
 
@@ -318,6 +397,7 @@ fn configured_device(config: &ChannelConfig, accel: &HardwareAccel) -> Option<St
     match accel {
         HardwareAccel::Vaapi => Some(vaapi_device(config).display().to_string()),
         HardwareAccel::Amf => video.amf_device.map(|index| index.to_string()),
+        HardwareAccel::Vulkan => video.vulkan_device.clone(),
         _ => None,
     }
 }
