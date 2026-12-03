@@ -274,7 +274,7 @@ impl HwAccel for Cuda {
             let is_vulkan_hdr = (video_stream.color_params.is_hdr()
                 || video_stream.dv_profile == Some(5))
                 && ffmpeg_info.has_hw_accel(&KnownHardwareAccel::Vulkan)
-                && ffmpeg_info.has_video_filter(&KnownVideoFilter::LibPlacebo)
+                && ffmpeg_info.libplacebo_imports_vulkan()
                 && self.can_vulkan_decode(video_stream);
 
             let decoder = if is_vulkan_hdr {
@@ -630,6 +630,65 @@ mod tests {
             },
             None,
         )
+    }
+
+    fn hdr_hevc_stream() -> ProbeResultVideoStream {
+        ProbeResultVideoStream {
+            stream_index: 0,
+            codec: String::from("hevc"),
+            codec_type: crate::probe::CodecType::Video,
+            dv_profile: None,
+            profile: String::from("Main 10"),
+            height: Some(2160),
+            width: Some(3840),
+            frame_rate: Default::default(),
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            pix_fmt: String::from("yuv420p10le"),
+            color_params: crate::probe::ProbeResultColorParams {
+                color_transfer: Some(String::from("smpte2084")),
+                ..Default::default()
+            },
+            field_order: None,
+            rotation: None,
+        }
+    }
+
+    fn hdr_decode_surface(libplacebo_options: &[&str]) -> FrameSurface {
+        let decoders = HashMap::from([(VideoFormat::Hevc, vec![8, 10])]);
+        let cuda = Cuda::new(
+            NvidiaCapabilities {
+                supported_decoders: decoders.clone(),
+                supported_encoders: HashMap::new(),
+                device_uuid: None,
+                encode_probe_error: None,
+            },
+            Some(VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: decoders,
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            }),
+        );
+        let libplacebo = KnownVideoFilter::LibPlacebo.to_string();
+        let ffmpeg_info = FfmpegInfo {
+            hwaccels: std::collections::HashSet::from([KnownHardwareAccel::Vulkan.to_string()]),
+            video_filters: std::collections::HashSet::from([libplacebo.clone()]),
+            video_filter_options: HashMap::from([(
+                libplacebo,
+                libplacebo_options.iter().map(|o| (*o).to_owned()).collect(),
+            )]),
+            ..Default::default()
+        };
+        cuda.make_decoder(&ffmpeg_info, &hdr_hevc_stream())
+            .unwrap()
+            .surface
+    }
+
+    #[test]
+    fn hdr_decodes_with_vulkan_only_when_libplacebo_imports_it() {
+        assert_eq!(hdr_decode_surface(&["shader_cache"]), FrameSurface::Vulkan);
+        assert_eq!(hdr_decode_surface(&[]), FrameSurface::Cuda);
     }
 
     fn gop_options(cuda: &Cuda, format: EncodeFormat, gop: u32) -> Vec<String> {

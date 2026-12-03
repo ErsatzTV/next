@@ -193,6 +193,11 @@ impl FfmpegInfo {
             .is_some_and(|options| options.contains(option))
     }
 
+    /// libplacebo < 5.278 can't import ffmpeg's Vulkan device; shader_cache needs 6.351+
+    pub fn libplacebo_imports_vulkan(&self) -> bool {
+        self.has_video_filter_option(&KnownVideoFilter::LibPlacebo, "shader_cache")
+    }
+
     /// Returns the "best" known filter from the inputted set. "Best" in this case is defined
     /// as 1. is a filter that the queried ffmpeg contains and 2. has the lowest preference index
     /// (i.e. index-0 in the preference list has higher priority than index-1)
