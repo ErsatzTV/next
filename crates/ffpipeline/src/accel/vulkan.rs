@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use crate::ArgVec;
+use crate::accel::LibplaceboPad;
 use crate::capabilities::vulkan::VulkanCapabilities;
 use crate::ffmpeg_info::{FfmpegInfo, KnownHardwareAccel, KnownVideoFilter};
 use crate::frame_size::FrameSize;
@@ -11,7 +12,7 @@ use crate::pipeline::{
 };
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::VideoCodec;
-use crate::video_filter::{ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp};
+use crate::video_filter::{PadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Vulkan {
@@ -48,9 +49,25 @@ impl HwAccel for Vulkan {
                 algorithm: filter_options.libplacebo.tonemapping.clone(),
                 shader_cache: filter_options.libplacebo.shader_cache_arg(ffmpeg_info),
                 format: Some(vulkan_format(format)),
-                size: None,
+                ..Default::default()
             }
             .into(),
+            VideoFilter::Pad(PadFilter {
+                size: Some(output), ..
+            }) if has_libplacebo
+                && output.width >= current_state.size.width
+                && output.height >= current_state.size.height =>
+            {
+                LibplaceboVulkan {
+                    shader_cache: filter_options.libplacebo.shader_cache_arg(ffmpeg_info),
+                    pad: Some(LibplaceboPad {
+                        input: current_state.size,
+                        output: *output,
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            }
             _ => video_filter.clone(),
         }
     }
@@ -164,12 +181,16 @@ pub struct LibplaceboVulkan {
     pub(crate) shader_cache: Option<String>,
     pub(crate) size: Option<FrameSize>,
     pub(crate) format: Option<PixelFormat>,
+    pub(crate) pad: Option<LibplaceboPad>,
 }
 
 impl LibplaceboVulkan {
-    /// one pass can tonemap only once
+    /// one pass can tonemap only once, and can't resize after padding
     pub(crate) fn fuse(&self, next: &LibplaceboVulkan) -> Option<LibplaceboVulkan> {
         if self.tonemap && next.tonemap {
+            return None;
+        }
+        if self.pad.is_some() && (next.size.is_some() || next.pad.is_some()) {
             return None;
         }
         let tonemap = if self.tonemap { self } else { next };
@@ -182,6 +203,7 @@ impl LibplaceboVulkan {
                 .or_else(|| next.shader_cache.clone()),
             size: next.size.or(self.size),
             format: next.format.or(self.format),
+            pad: next.pad.or(self.pad),
         })
     }
 }
@@ -206,6 +228,11 @@ impl VideoFilterOp for LibplaceboVulkan {
             state.size = *size;
             state.set_square_pixels();
         }
+
+        if let Some(pad) = &self.pad {
+            state.size = pad.output;
+            state.set_square_pixels();
+        }
     }
 
     fn required_surface(&self) -> Option<FrameSurface> {
@@ -215,8 +242,10 @@ impl VideoFilterOp for LibplaceboVulkan {
     fn as_arg(&self) -> Option<String> {
         let mut options = Vec::new();
 
-        if let Some(size) = &self.size {
-            options.push(format!("w={}:h={}", size.width, size.height));
+        match (&self.pad, &self.size) {
+            (Some(pad), _) => options.push(pad.as_options()),
+            (None, Some(size)) => options.push(format!("w={}:h={}", size.width, size.height)),
+            (None, None) => {}
         }
 
         if self.tonemap {
@@ -238,7 +267,12 @@ impl VideoFilterOp for LibplaceboVulkan {
             "libplacebo={}{}{}",
             options.join(":"),
             self.shader_cache.as_deref().unwrap_or_default(),
-            if self.size.is_some() { ",setsar=1" } else { "" },
+            // libplacebo sets SAR as if it stretched to w:h
+            if self.size.is_some() || self.pad.is_some() {
+                ",setsar=1"
+            } else {
+                ""
+            },
         ))
     }
 }
@@ -342,6 +376,50 @@ mod tests {
                 "libplacebo=w=1280:h=720:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=nv12:shader_cache=/tmp/lp/,setsar=1"
             )
         );
+    }
+
+    fn size(width: u32, height: u32) -> FrameSize {
+        FrameSize { width, height }
+    }
+
+    #[test]
+    fn scale_and_pad_render_in_one_pass() {
+        let filter = LibplaceboVulkan {
+            size: Some(size(1440, 1080)),
+            pad: Some(LibplaceboPad {
+                input: size(1440, 1080),
+                output: size(1920, 1080),
+            }),
+            format: Some(PixelFormat::Nv12),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.as_arg().as_deref(),
+            Some(
+                "libplacebo=w=1920:h=1080:pos_x=240:pos_y=0:pos_w=1440:pos_h=1080:fillcolor=black:format=nv12,setsar=1"
+            )
+        );
+    }
+
+    #[test]
+    fn padded_pass_fuses_format_but_not_resize() {
+        let padded = LibplaceboVulkan {
+            pad: Some(LibplaceboPad {
+                input: size(1440, 1080),
+                output: size(1920, 1080),
+            }),
+            ..Default::default()
+        };
+        let format = LibplaceboVulkan {
+            format: Some(PixelFormat::P010),
+            ..Default::default()
+        };
+        let scale = LibplaceboVulkan {
+            size: Some(size(1280, 720)),
+            ..Default::default()
+        };
+        assert!(padded.fuse(&format).is_some_and(|f| f.pad.is_some()));
+        assert!(padded.fuse(&scale).is_none());
     }
 
     #[test]
