@@ -20,7 +20,7 @@ pub(crate) mod probe;
     any(target_os = "linux", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use probe::best_device_luid;
+pub use probe::{best_device_luid, list_devices};
 
 #[cfg(not(all(
     any(target_os = "linux", target_os = "windows"),
@@ -32,7 +32,7 @@ pub(crate) mod stub;
     any(target_os = "linux", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-pub use stub::best_device_luid;
+pub use stub::{best_device_luid, list_devices};
 
 /// Same textual form `nvidia-smi -L` prints, so the two can be compared by eye
 pub fn format_uuid(uuid: [u8; 16]) -> String {
@@ -45,6 +45,30 @@ pub fn format_uuid(uuid: [u8; 16]) -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+/// same forms as ffmpeg's `-init_hw_device vulkan:<device>`
+#[derive(Debug, Clone, PartialEq)]
+pub enum VulkanDevice {
+    Index(u32),
+    Name(String),
+}
+
+impl From<&str> for VulkanDevice {
+    fn from(value: &str) -> Self {
+        value.parse().map_or_else(
+            |_| VulkanDevice::Name(value.to_owned()),
+            VulkanDevice::Index,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VulkanDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub device_type: &'static str,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

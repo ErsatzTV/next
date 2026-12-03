@@ -14,7 +14,7 @@ use crate::error::{ChannelError, IoContext};
 
 pub const SUPPORTED_SCHEMA: SchemaVersion = SchemaVersion {
     breaking: 1,
-    compatible: 5,
+    compatible: 6,
 };
 pub const SCHEMA: VersionedSchema =
     VersionedSchema::new("https://ersatztv.org/channel/version/", SUPPORTED_SCHEMA);
@@ -358,6 +358,11 @@ pub struct VideoNormalizationConfig {
     pub vaapi_device: Option<PathBuf>,
     /// VAAPI driver. Unset lets libva select the driver for `vaapi_device`.
     pub vaapi_driver: Option<VaapiDriver>,
+    /// Vulkan device for the `vulkan` accel: an index (e.g. `1`) or part of the device name
+    /// (e.g. `WX 3200`, case-sensitive). `ersatztv-channel describe --probe` lists the devices.
+    /// Unset or empty picks the discrete GPU with the most video support.
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub vulkan_device: Option<String>,
     /// Whether VAAPI HEVC encoding may use the low-power entrypoint (Intel VDEnc) when the GPU also
     /// has the default one. Default `auto`.
     #[serde(default)]
@@ -793,7 +798,16 @@ impl HardwareAccel {
                 }
             }
             HardwareAccel::Vulkan => {
-                let capabilities = ffpipeline::capabilities::vulkan::VulkanCapabilities::probe();
+                let device = channel_config
+                    .normalization
+                    .video
+                    .vulkan_device
+                    .as_deref()
+                    .map(ffpipeline::capabilities::vulkan::VulkanDevice::from);
+                let capabilities =
+                    ffpipeline::capabilities::vulkan::VulkanCapabilities::probe_device(
+                        device.as_ref(),
+                    );
                 match capabilities {
                     Ok(capabilities) => {
                         log::debug!("detected Vulkan capabilities: {:?}", capabilities);
@@ -1038,6 +1052,12 @@ fn deserialize_filter_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<S
         }
         v => Ok(v),
     }
+}
+
+fn deserialize_optional_string<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()))
 }
 
 fn deserialize_optional_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
@@ -1350,6 +1370,16 @@ mod tests {
         let message = config_error(load(&[base]).await);
 
         assert!(message.contains("may only contain"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn empty_vulkan_device_is_unset() {
+        let mut base = base();
+        base["normalization"]["video"]["vulkan_device"] = json!("");
+
+        let config = load(&[base]).await.unwrap();
+
+        assert_eq!(config.normalization.video.vulkan_device, None);
     }
 
     #[tokio::test]
