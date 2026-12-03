@@ -64,6 +64,8 @@ pub enum KnownVideoFilter {
     Bwdif,
     #[strum(serialize = "bwdif_cuda")]
     BwdifCuda,
+    #[strum(serialize = "bwdif_vulkan")]
+    BwdifVulkan,
     #[strum(serialize = "deinterlace_vaapi")]
     DeinterlaceVaapi,
     #[strum(serialize = "libplacebo")]

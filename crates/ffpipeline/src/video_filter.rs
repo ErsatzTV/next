@@ -98,6 +98,7 @@ pub enum VideoFilter {
     // Vulkan hardware filters
     ScaleVulkan(accel::vulkan::ScaleVulkan),
     LibplaceboVulkan(accel::vulkan::LibplaceboVulkan),
+    BwdifVulkan(accel::vulkan::BwdifVulkan),
     // VideoToolbox hardware filters
     ScaleVt(accel::video_toolbox::ScaleVt),
 }

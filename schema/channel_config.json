@@ -1,5 +1,5 @@
 {
-  "$id": "https://ersatztv.org/channel/version/0.1.6",
+  "$id": "https://ersatztv.org/channel/version/0.1.7",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ChannelConfig",
   "description": "Settings for one channel: where its playout is, which ffmpeg to use, and the output format.\nA relative path in any of these settings is relative to the file that sets it.",
@@ -217,6 +217,21 @@
       "properties": {
         "mode": {
           "description": "Value for the `bwdif` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`, `-`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "pattern": "^[a-z0-9_.+-]+$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BwdifVulkanOptions": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "Value for the `bwdif_vulkan` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`,\n`-`.",
           "type": [
             "string",
             "null"
@@ -655,6 +670,18 @@
           ],
           "default": null
         },
+        "bwdif_vulkan": {
+          "description": "Options for the [`bwdif_vulkan`](https://ffmpeg.org/ffmpeg-filters.html#bwdif_005fvulkan)\nfilter, used for Vulkan deinterlacing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BwdifVulkanOptions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "deinterlace_qsv": {
           "description": "Options for the `deinterlace_qsv` filter, used for QSV deinterlacing. Run\n`ffmpeg -h filter=deinterlace_qsv` for its options.",
           "anyOf": [
@@ -857,6 +884,7 @@
           "default": {
             "bwdif": null,
             "bwdif_cuda": null,
+            "bwdif_vulkan": null,
             "deinterlace_qsv": null,
             "deinterlace_vaapi": null,
             "libplacebo": null,

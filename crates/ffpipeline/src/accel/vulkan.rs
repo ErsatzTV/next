@@ -6,13 +6,15 @@ use crate::capabilities::vulkan::VulkanCapabilities;
 use crate::ffmpeg_info::{FfmpegInfo, KnownHardwareAccel, KnownVideoFilter};
 use crate::frame_size::FrameSize;
 use crate::hw_accel::{HwAccel, HwDecoder};
-use crate::output_settings::VideoFilterOptions;
+use crate::output_settings::{BwdifVulkanOptions, VideoFilterOptions};
 use crate::pipeline::{
     EncodeFormat, FrameState, FrameSurface, PixelFormat, SurfaceSet, VideoFormat,
 };
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::VideoCodec;
-use crate::video_filter::{PadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp};
+use crate::video_filter::{
+    DeinterlaceFilter, PadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Vulkan {
@@ -65,6 +67,14 @@ impl HwAccel for Vulkan {
                         output: *output,
                     }),
                     ..Default::default()
+                }
+                .into()
+            }
+            VideoFilter::Deinterlace(DeinterlaceFilter { .. })
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::BwdifVulkan) =>
+            {
+                BwdifVulkan {
+                    options: filter_options.bwdif_vulkan.clone(),
                 }
                 .into()
             }
@@ -306,6 +316,31 @@ impl VideoFilterOp for ScaleVulkan {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BwdifVulkan {
+    pub(crate) options: BwdifVulkanOptions,
+}
+
+impl VideoFilterOp for BwdifVulkan {
+    fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
+        None
+    }
+
+    fn apply_to(&self, state: &mut FrameState) {
+        state.is_interlaced = false;
+        state.surface = FrameSurface::Vulkan;
+    }
+
+    fn required_surface(&self) -> Option<FrameSurface> {
+        Some(FrameSurface::Vulkan)
+    }
+
+    fn as_arg(&self) -> Option<String> {
+        let mode = self.options.mode.as_deref().unwrap_or("0");
+        Some(format!("bwdif_vulkan={mode}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -420,6 +455,59 @@ mod tests {
         };
         assert!(padded.fuse(&format).is_some_and(|f| f.pad.is_some()));
         assert!(padded.fuse(&scale).is_none());
+    }
+
+    fn deinterlace_on(info: &FfmpegInfo, options: &VideoFilterOptions) -> VideoFilter {
+        use crate::color::FrameColor;
+        use crate::pipeline::HdrFormat;
+        use crate::video_filter::{SoftwareDeinterlaceFilter, SoftwareDeinterlaceOptions};
+
+        let state = FrameState {
+            size: size(720, 480),
+            is_anamorphic: false,
+            is_interlaced: true,
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            surface: FrameSurface::Vulkan,
+            pixel_format: PixelFormat::Nv12,
+            color: FrameColor::default(),
+            hdr_format: HdrFormat::None,
+            rotation: None,
+            decoder_frames: false,
+            sar_written: false,
+        };
+        let sw_deinterlace = VideoFilter::Deinterlace(DeinterlaceFilter {
+            filter: SoftwareDeinterlaceFilter::Bwdif(Default::default()),
+            options: SoftwareDeinterlaceOptions::default(),
+            input_is_interlaced: true,
+        });
+        vulkan().best_filter(&sw_deinterlace, info, &state, options)
+    }
+
+    #[test]
+    fn deinterlaces_with_bwdif_vulkan() {
+        let info = FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::BwdifVulkan.to_string()]),
+            ..Default::default()
+        };
+        let filter = deinterlace_on(&info, &VideoFilterOptions::default());
+        assert!(matches!(filter, VideoFilter::BwdifVulkan(_)));
+        assert_eq!(filter.as_arg().as_deref(), Some("bwdif_vulkan=0"));
+
+        let options = VideoFilterOptions {
+            bwdif_vulkan: BwdifVulkanOptions {
+                mode: Some(String::from("send_field")),
+            },
+            ..Default::default()
+        };
+        let filter = deinterlace_on(&info, &options);
+        assert_eq!(filter.as_arg().as_deref(), Some("bwdif_vulkan=send_field"));
+    }
+
+    #[test]
+    fn deinterlaces_in_software_without_bwdif_vulkan() {
+        let filter = deinterlace_on(&FfmpegInfo::default(), &VideoFilterOptions::default());
+        assert!(matches!(filter, VideoFilter::Deinterlace(_)));
     }
 
     #[test]
