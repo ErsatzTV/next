@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 - Vulkan: fix transcodes that change bit depth
 - Vulkan: fix distorted scaling on NVIDIA GPUs
+- Vulkan: fix Dolby Vision profile 5 items failing on GPUs that can't decode HEVC 10-bit with Vulkan
 
 ## [0.2.9] - 2026-12-01
 ### Changed
