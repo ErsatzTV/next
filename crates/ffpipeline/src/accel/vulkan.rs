@@ -3,10 +3,12 @@ use serde::Serialize;
 use crate::ArgVec;
 use crate::accel::LibplaceboPad;
 use crate::capabilities::vulkan::VulkanCapabilities;
+use crate::color::FrameColor;
 use crate::ffmpeg_info::{FfmpegInfo, KnownHardwareAccel, KnownVideoFilter};
 use crate::frame_size::FrameSize;
 use crate::hw_accel::{HwAccel, HwDecoder};
 use crate::output_settings::{BwdifVulkanOptions, VideoFilterOptions};
+use crate::overlay_filter::{FramePoint, OverlayFilter, OverlayKind, OverlayKindOp};
 use crate::pipeline::{
     EncodeFormat, FrameState, FrameSurface, PixelFormat, SurfaceSet, VideoFormat,
 };
@@ -29,6 +31,11 @@ impl HwAccel for Vulkan {
         current_state: &FrameState,
         filter_options: &VideoFilterOptions,
     ) -> VideoFilter {
+        // keep overlay inputs in software; uploading for a single pass drops alpha
+        if current_state.pixel_format.has_alpha() {
+            return video_filter.clone();
+        }
+
         let has_libplacebo = ffmpeg_info.libplacebo_imports_vulkan();
         match video_filter {
             VideoFilter::Scale(ScaleFilter { size, .. }) if has_libplacebo => LibplaceboVulkan {
@@ -79,6 +86,34 @@ impl HwAccel for Vulkan {
                 .into()
             }
             _ => video_filter.clone(),
+        }
+    }
+
+    fn best_overlay(
+        &self,
+        overlay_filter: &OverlayFilter,
+        ffmpeg_info: &FfmpegInfo,
+        current_state: &FrameState,
+        filter_options: &VideoFilterOptions,
+    ) -> OverlayFilter {
+        match overlay_filter.kind {
+            // libplacebo resets SAR with several inputs, stretching anamorphic frames
+            OverlayKind::Software(_)
+                if ffmpeg_info.libplacebo_imports_vulkan()
+                    && ffmpeg_info
+                        .has_video_filter_option(&KnownVideoFilter::LibPlacebo, "timing")
+                    && !current_state.is_anamorphic =>
+            {
+                overlay_filter.with_kind(
+                    VulkanOverlay {
+                        shader_cache: filter_options.libplacebo.shader_cache_arg(ffmpeg_info),
+                        format: vulkan_format(&current_state.pixel_format),
+                        color: current_state.color,
+                    }
+                    .into(),
+                )
+            }
+            _ => overlay_filter.clone(),
         }
     }
 
@@ -284,6 +319,67 @@ impl VideoFilterOp for LibplaceboVulkan {
                 ""
             },
         ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VulkanOverlay {
+    pub(crate) shader_cache: Option<String>,
+    pub(crate) format: PixelFormat,
+    pub(crate) color: FrameColor,
+}
+
+impl OverlayKindOp for VulkanOverlay {
+    fn apply_to(&self, state: &mut FrameState) {
+        state.surface = FrameSurface::Vulkan;
+        state.pixel_format = self.format;
+        state.set_square_pixels();
+    }
+
+    fn main_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            surface: FrameSurface::Vulkan,
+            pixel_format: vulkan_format(&current_state.pixel_format),
+            ..current_state.clone()
+        }
+    }
+
+    fn secondary_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            surface: FrameSurface::Vulkan,
+            pixel_format: PixelFormat::Rgba,
+            ..current_state.clone()
+        }
+    }
+
+    fn as_arg(&self, location: Option<FramePoint>) -> Option<String> {
+        // like overlay: timing=first (ETV ffmpeg) keeps main's timestamps and end,
+        // disable_linear blends in gamma. format: output otherwise follows the overlay input
+        let mut options = vec![
+            String::from("inputs=2:timing=first"),
+            format!("format={}", self.format.as_arg()),
+            self.color.to_libplacebo(),
+            String::from("range=tv:disable_linear=1"),
+            String::from("pos_w='if(idx,iw,ow)':pos_h='if(idx,ih,oh)'"),
+        ];
+        if let Some(location) = location {
+            options.push(format!(
+                "pos_x='if(idx,{},0)':pos_y='if(idx,{},0)'",
+                location.x, location.y
+            ));
+        }
+
+        // 8.1.2 libplacebo output has no SAR
+        Some(format!(
+            "libplacebo={}{},setsar=1",
+            options.join(":"),
+            self.shader_cache.as_deref().unwrap_or_default()
+        ))
+    }
+
+    fn configure(&mut self, main: &FrameState) {
+        self.format = vulkan_format(&main.pixel_format);
+        self.color = main.color;
     }
 }
 
@@ -508,6 +604,21 @@ mod tests {
     fn deinterlaces_in_software_without_bwdif_vulkan() {
         let filter = deinterlace_on(&FfmpegInfo::default(), &VideoFilterOptions::default());
         assert!(matches!(filter, VideoFilter::Deinterlace(_)));
+    }
+
+    #[test]
+    fn overlay_places_only_the_secondary_input() {
+        let overlay = VulkanOverlay {
+            shader_cache: Some(String::from(":shader_cache=/tmp/lp/")),
+            format: PixelFormat::Nv12,
+            color: FrameColor::bt709(),
+        };
+        assert_eq!(
+            overlay.as_arg(Some(FramePoint { x: 40, y: 20 })).as_deref(),
+            Some(
+                "libplacebo=inputs=2:timing=first:format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:disable_linear=1:pos_w='if(idx,iw,ow)':pos_h='if(idx,ih,oh)':pos_x='if(idx,40,0)':pos_y='if(idx,20,0)':shader_cache=/tmp/lp/,setsar=1"
+            )
+        );
     }
 
     #[test]

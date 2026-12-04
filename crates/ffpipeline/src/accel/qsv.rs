@@ -91,6 +91,7 @@ impl HwAccel for Qsv {
         overlay_filter: &OverlayFilter,
         ffmpeg_info: &FfmpegInfo,
         current_state: &FrameState,
+        _filter_options: &VideoFilterOptions,
     ) -> OverlayFilter {
         match overlay_filter.kind {
             // overlay_qsv only supports 8-bit content

@@ -118,6 +118,8 @@ impl HwUploadFilter {
             (FrameSurface::Cuda, 8, true) => PixelFormat::Yuva420p,
             (FrameSurface::Vaapi, 8, true) => PixelFormat::Bgra,
             (FrameSurface::Qsv, 8, true) => PixelFormat::Bgra,
+            // libplacebo swaps red and blue in uploaded bgra
+            (FrameSurface::Vulkan, 8, true) => PixelFormat::Rgba,
             _ => PixelFormat::Nv12,
         }
     }

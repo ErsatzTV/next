@@ -202,6 +202,7 @@ impl HwAccel for Vaapi {
         overlay_filter: &OverlayFilter,
         ffmpeg_info: &FfmpegInfo,
         _current_state: &FrameState,
+        _filter_options: &VideoFilterOptions,
     ) -> OverlayFilter {
         match overlay_filter.kind {
             OverlayKind::Software(_)

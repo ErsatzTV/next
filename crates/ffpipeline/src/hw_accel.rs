@@ -31,6 +31,7 @@ pub trait HwAccel {
         overlay_filter: &OverlayFilter,
         _ffmpeg_info: &FfmpegInfo,
         _current_state: &FrameState,
+        _filter_options: &VideoFilterOptions,
     ) -> OverlayFilter {
         overlay_filter.clone()
     }

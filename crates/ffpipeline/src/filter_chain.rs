@@ -5,7 +5,7 @@ use crate::ffmpeg_info::FfmpegInfo;
 use crate::hw_accel::{HardwareAccel, HwAccel};
 use crate::output_settings::VideoFilterOptions;
 use crate::overlay_filter::{OverlayFilter, OverlayKind, OverlayKindOp, OverlaySource};
-use crate::pipeline::{FrameState, FrameSurface, HdrFormat, PixelFormat, SurfaceSet};
+use crate::pipeline::{FrameState, FrameSurface, HdrFormat, PixelFormat, Sampling, SurfaceSet};
 use crate::video_filter::{
     FormatFilter, HwDownloadFilter, HwUploadFilter, LimitedRangeFilter, PadFilter, VideoFilter,
     VideoFilterOp,
@@ -147,8 +147,8 @@ impl FilterChain {
                 let PipelineFilter::Overlay(o) = f else {
                     return false;
                 };
-                let at_input = a.best_overlay(o, ffmpeg_info, initial_state);
-                let at_8bit = a.best_overlay(o, ffmpeg_info, &initial_state_8bit);
+                let at_input = a.best_overlay(o, ffmpeg_info, initial_state, filter_options);
+                let at_8bit = a.best_overlay(o, ffmpeg_info, &initial_state_8bit, filter_options);
                 matches!(at_input.kind, OverlayKind::Software(_))
                     && !matches!(at_8bit.kind, OverlayKind::Software(_))
             });
@@ -237,7 +237,9 @@ impl FilterChain {
                 }
                 PipelineFilter::Overlay(overlay) => {
                     let mut best = match accel {
-                        Some(a) => a.best_overlay(overlay, ffmpeg_info, &current_state),
+                        Some(a) => {
+                            a.best_overlay(overlay, ffmpeg_info, &current_state, filter_options)
+                        }
                         _ => overlay.clone(),
                     };
 
@@ -272,6 +274,7 @@ impl FilterChain {
 
                     // ensure secondary input matches overlay required surface, pixel format
                     let sec_req = best.kind.secondary_input_state(&current_state);
+                    Self::use_overlay_rgb_format(&mut best.secondary, sec_req.pixel_format);
                     let mut sec = FilterChain::new(
                         Self::convert_before_still_image_boundary(&best.secondary, &sec_req, accel)
                             .into_iter()
@@ -445,6 +448,18 @@ impl FilterChain {
             filters.insert(loop_index, FormatFilter { format }.into());
         }
         filters
+    }
+
+    /// A canvas picks bgra before the overlay is known; use the overlay's RGB alpha format
+    /// (Vulkan: rgba) instead to avoid a second conversion.
+    fn use_overlay_rgb_format(secondary: &mut [VideoFilter], format: PixelFormat) {
+        let rgb_alpha = |f: PixelFormat| f.has_alpha() && f.sampling() == Sampling::Rgb;
+        if let Some(VideoFilter::Format(filter)) = secondary.first_mut()
+            && rgb_alpha(filter.format)
+            && rgb_alpha(format)
+        {
+            filter.format = format;
+        }
     }
 
     /// After the overlay format conversion, so a still image bakes it in; on an earlier RGB
@@ -1282,6 +1297,139 @@ mod tests {
             "unexpected secondary: {sec}"
         );
         assert_eq!(sec.matches("format=").count(), 2, "{sec}");
+    }
+
+    fn vulkan_overlay_graph(main: FrameState, libplacebo_options: &[&str]) -> String {
+        let accel = HardwareAccel::Vulkan(crate::accel::vulkan::Vulkan {
+            capabilities: VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            },
+        });
+        let ffmpeg_info = FfmpegInfo {
+            video_filter_options: HashMap::from([(
+                KnownVideoFilter::LibPlacebo.to_string(),
+                libplacebo_options.iter().map(|o| (*o).to_owned()).collect(),
+            )]),
+            ..ffmpeg_info_with_libplacebo()
+        };
+        let mut chain = FilterChain::new(vec![periodic_watermark(Vec::new())]);
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(accel),
+            &VideoFilterOptions::default(),
+            &main,
+            &EncoderTarget {
+                surface: FrameSurface::Vulkan,
+                pixel_format: Some(main.pixel_format),
+                also_accepts: Vec::new(),
+            },
+        );
+        chain.build("0:a", "0:v", None, &[Some(String::from("1:0"))]);
+        chain.as_arg()[1].to_string()
+    }
+
+    #[test]
+    fn vulkan_overlay_composites_with_libplacebo_at_output_rate() {
+        let graph = vulkan_overlay_graph(
+            sdr_state(FrameSurface::Vulkan, PixelFormat::Nv12),
+            &["shader_cache", "timing"],
+        );
+
+        assert!(
+            graph.contains("alpha=1:enable='between(t,2.8,4.4)',hwupload[v_s0]"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains(
+                "[0:v][v_s0]libplacebo=inputs=2:timing=first:format=nv12:colorspace=unknown:range=tv:disable_linear=1:pos_w='if(idx,iw,ow)':pos_h='if(idx,ih,oh)',setsar=1[v_o0]"
+            ),
+            "{graph}"
+        );
+        assert!(!graph.contains("hwdownload"), "{graph}");
+    }
+
+    #[test]
+    fn vulkan_overlay_keeps_10_bit() {
+        let graph = vulkan_overlay_graph(
+            sdr_state(FrameSurface::Vulkan, PixelFormat::P010),
+            &["shader_cache", "timing"],
+        );
+        assert!(
+            graph.contains("libplacebo=inputs=2:timing=first:format=p010:"),
+            "{graph}"
+        );
+        assert!(!graph.contains("hwdownload"), "{graph}");
+    }
+
+    #[test]
+    fn vulkan_overlay_on_anamorphic_frames_stays_in_software() {
+        let graph = vulkan_overlay_graph(
+            FrameState {
+                is_anamorphic: true,
+                ..sdr_state(FrameSurface::Vulkan, PixelFormat::Nv12)
+            },
+            &["shader_cache", "timing"],
+        );
+        assert!(!graph.contains("inputs=2"), "{graph}");
+        assert!(graph.contains("overlay="), "{graph}");
+    }
+
+    #[test]
+    fn vulkan_overlay_converts_canvas_to_rgba_once() {
+        let accel = HardwareAccel::Vulkan(crate::accel::vulkan::Vulkan {
+            capabilities: VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            },
+        });
+        let ffmpeg_info = FfmpegInfo {
+            video_filter_options: HashMap::from([(
+                KnownVideoFilter::LibPlacebo.to_string(),
+                HashSet::from([String::from("shader_cache"), String::from("timing")]),
+            )]),
+            ..ffmpeg_info_with_libplacebo()
+        };
+        let main = sdr_state(FrameSurface::Vulkan, PixelFormat::Nv12);
+        let canvas = |format| {
+            PipelineFilter::Overlay(OverlayFilter {
+                kind: SoftwareOverlay::default().into(),
+                secondary: vec![
+                    FormatFilter {
+                        format: PixelFormat::Bgra,
+                    }
+                    .into(),
+                ],
+                secondary_initial_state: sdr_state(FrameSurface::System, format),
+                secondary_source: OverlaySource::Graphics(0),
+                location: None,
+            })
+        };
+
+        let yuva = secondary_chain(
+            canvas(PixelFormat::Yuva420p),
+            Some(accel.clone()),
+            &ffmpeg_info,
+            main.clone(),
+        );
+        assert_eq!(yuva, "[1:0]format=rgba,hwupload[v_s0]");
+
+        let rgba = secondary_chain(canvas(PixelFormat::Rgba), Some(accel), &ffmpeg_info, main);
+        assert_eq!(rgba, "[1:0]hwupload[v_s0]");
+    }
+
+    #[test]
+    fn vulkan_overlay_needs_libplacebo_timing_option() {
+        let graph = vulkan_overlay_graph(
+            sdr_state(FrameSurface::Vulkan, PixelFormat::Nv12),
+            &["shader_cache"],
+        );
+        assert!(!graph.contains("inputs=2"), "{graph}");
+        assert!(graph.contains("overlay="), "{graph}");
     }
 
     #[test]
