@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - `describe --probe` lists every Vulkan device
 - Vulkan: deinterlace in hardware with `bwdif_vulkan` filter
   - Set its mode with `normalization.video.filters.bwdif_vulkan` (channel config 0.1.7)
+- Vulkan: overlay watermarks, graphics and image subtitles in hardware with `libplacebo` filter
 
 ### Fixed
 - Vulkan: fix transcodes that change bit depth

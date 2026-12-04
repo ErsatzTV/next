@@ -56,6 +56,36 @@ static MATRICES: &[&str] = &[
     "ipt-c2",
 ];
 
+// libplacebo accepts a subset
+static LIBPLACEBO_TRANSFERS: &[&str] = &[
+    "bt709",
+    "bt470m",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "linear",
+    "iec61966-2-4",
+    "bt1361e",
+    "iec61966-2-1",
+    "bt2020-10",
+    "bt2020-12",
+    "smpte2084",
+    "arib-std-b67",
+    "vlog",
+];
+
+static LIBPLACEBO_MATRICES: &[&str] = &[
+    "gbr",
+    "bt709",
+    "bt470bg",
+    "smpte170m",
+    "smpte240m",
+    "ycgco",
+    "bt2020nc",
+    "bt2020c",
+    "ictcp",
+];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ColorTag {
     #[default]
@@ -146,6 +176,27 @@ impl FrameColor {
             self.transfer.setparams_value()?,
             self.matrix.setparams_value()?
         ))
+    }
+
+    /// Output tags that stop libplacebo converting colors. colorspace is always set: with
+    /// several inputs it can follow the overlay (RGB). Unset primaries and transfer follow
+    /// the first input.
+    pub(crate) fn to_libplacebo(self) -> String {
+        let named = |tag: ColorTag, accepted: &[&str]| match tag {
+            ColorTag::Named(name) if accepted.contains(&name) => Some(name),
+            _ => None,
+        };
+        let mut options = vec![format!(
+            "colorspace={}",
+            named(self.matrix, LIBPLACEBO_MATRICES).unwrap_or("unknown")
+        )];
+        if let Some(primaries) = named(self.primaries, PRIMARIES) {
+            options.push(format!("color_primaries={primaries}"));
+        }
+        if let Some(transfer) = named(self.transfer, LIBPLACEBO_TRANSFERS) {
+            options.push(format!("color_trc={transfer}"));
+        }
+        options.join(":")
     }
 
     pub(crate) fn as_bt709_around(self, filter: &str) -> Option<String> {
@@ -294,6 +345,25 @@ mod tests {
                 "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,pad_vaapi,\
                  setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
             )
+        );
+    }
+
+    #[test]
+    fn libplacebo_tags_keep_only_names_it_accepts() {
+        assert_eq!(
+            FrameColor::bt709().to_libplacebo(),
+            "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+        );
+        assert_eq!(FrameColor::default().to_libplacebo(), "colorspace=unknown");
+        let params = ProbeResultColorParams {
+            color_space: Some(String::from("fcc")),
+            color_transfer: Some(String::from("log100")),
+            color_primaries: Some(String::from("film")),
+            ..Default::default()
+        };
+        assert_eq!(
+            FrameColor::from(&params).to_libplacebo(),
+            "colorspace=unknown:color_primaries=film"
         );
     }
 }

@@ -3,6 +3,7 @@ use enum_dispatch::enum_dispatch;
 use crate::accel::cuda::CudaOverlay;
 use crate::accel::qsv::QsvOverlay;
 use crate::accel::vaapi::VaapiOverlay;
+use crate::accel::vulkan::VulkanOverlay;
 use crate::pipeline::{FrameState, FrameSurface, PixelFormat};
 use crate::video_filter::VideoFilter;
 
@@ -43,6 +44,7 @@ pub enum OverlayKind {
     Cuda(CudaOverlay),
     Qsv(QsvOverlay),
     Vaapi(VaapiOverlay),
+    Vulkan(VulkanOverlay),
 }
 
 #[derive(Debug, Clone)]
