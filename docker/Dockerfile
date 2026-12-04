@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # keep equal to .github/ffmpeg.json (.github/scripts/ffmpeg-pin.sh check)
-ARG FFMPEG_IMAGE=ghcr.io/ersatztv/ersatztv-ffmpeg-develop:8.1.2-3bd77ade-develop@sha256:92e91c9e6965519bbe92fb9b649676929e6bd3cca88a09856e052a37347fa68a
+ARG FFMPEG_IMAGE=ghcr.io/ersatztv/ersatztv-ffmpeg-develop:8.1.2-4f994492-develop@sha256:b16ed610e4eb06d5e9eafd2895cd1ad4f0817c74d2592df23751de735c3b2205
 
 # Build on BUILDPLATFORM so the compiler does not run under QEMU.
 FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS chef
