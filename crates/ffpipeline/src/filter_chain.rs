@@ -662,17 +662,7 @@ impl FilterChain {
     }
 
     pub(crate) fn optimize(&mut self) {
-        // remove DV5 workaround with libplacebo
-        if self.filters.iter().any(|f| {
-            matches!(
-                f,
-                PipelineFilter::Video(VideoFilter::LibplaceboCuda(_))
-                    | PipelineFilter::Video(VideoFilter::LibplaceboVaapi(_))
-            ) || matches!(f, PipelineFilter::Video(VideoFilter::LibplaceboVulkan(l)) if l.tonemap)
-        }) {
-            self.filters
-                .retain(|f| !matches!(f, PipelineFilter::Video(VideoFilter::Dv5Workaround(_))));
-        }
+        self.drop_dv5_workaround_for_libplacebo();
 
         loop {
             let mut changed = false;
@@ -770,6 +760,32 @@ impl FilterChain {
         // CopyQsv must stay: without input state, VPP may be a passthrough.
         va.fuse(vb)
             .map(|fused| PipelineFilter::Video(VideoFilter::VppQsv(fused)))
+    }
+
+    /// libplacebo handles DV5 color itself, so the setparams workaround is not needed.
+    /// Keep it for uploaded frames: they pass through swscale first, which can't convert ipt-c2.
+    fn drop_dv5_workaround_for_libplacebo(&mut self) {
+        let Some(libplacebo) = self.filters.iter().position(|f| {
+            matches!(
+                f,
+                PipelineFilter::Video(VideoFilter::LibplaceboCuda(_))
+                    | PipelineFilter::Video(VideoFilter::LibplaceboVaapi(_))
+            ) || matches!(f, PipelineFilter::Video(VideoFilter::LibplaceboVulkan(l)) if l.tonemap)
+        }) else {
+            return;
+        };
+        let uploaded = self.filters[..libplacebo].iter().any(|f| {
+            matches!(
+                f,
+                PipelineFilter::Video(
+                    VideoFilter::HwUpload(_) | VideoFilter::HwUploadCudaWorkaround(_)
+                )
+            )
+        });
+        if !uploaded {
+            self.filters
+                .retain(|f| !matches!(f, PipelineFilter::Video(VideoFilter::Dv5Workaround(_))));
+        }
     }
 
     fn try_fuse_vulkan(a: &PipelineFilter, b: &PipelineFilter) -> Option<PipelineFilter> {
@@ -2168,6 +2184,62 @@ mod tests {
             [
                 "libplacebo=w=1920:h=1080:pos_x=0:pos_y=140:pos_w=1920:pos_h=800:fillcolor=black,setsar=1"
             ]
+        );
+    }
+
+    fn dv5_vulkan_tonemap_args(decoded: FrameSurface, pixel_format: PixelFormat) -> Vec<String> {
+        let accel = HardwareAccel::Vulkan(crate::accel::vulkan::Vulkan {
+            capabilities: VulkanCapabilities {
+                device_index: 0,
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                can_import_drm_prime: false,
+            },
+        });
+        let mut chain = FilterChain::new(vec![
+            PipelineFilter::Video(crate::video_filter::Dv5WorkaroundFilter.into()),
+            PipelineFilter::Video(libplacebo_tonemap(PixelFormat::Yuv420p)),
+        ]);
+        chain.resolve(
+            &ffmpeg_info_with_libplacebo(),
+            &Some(accel),
+            &VideoFilterOptions::default(),
+            &FrameState {
+                hdr_format: HdrFormat::Dv5,
+                ..sdr_state(decoded, pixel_format)
+            },
+            &EncoderTarget {
+                surface: FrameSurface::System,
+                pixel_format: Some(PixelFormat::Yuv420p),
+                also_accepts: Vec::new(),
+            },
+        );
+        chain.optimize();
+        video_args(&chain)
+    }
+
+    #[test]
+    fn dv5_workaround_dropped_when_libplacebo_gets_decoded_vulkan_frames() {
+        let args = dv5_vulkan_tonemap_args(FrameSurface::Vulkan, PixelFormat::P010);
+        assert!(
+            args.iter().any(|a| a.starts_with("libplacebo=tonemapping")),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.starts_with("setparams")), "{args:?}");
+    }
+
+    #[test]
+    fn dv5_workaround_kept_before_upload_from_software_decode() {
+        let args = dv5_vulkan_tonemap_args(FrameSurface::System, PixelFormat::Yuv420p10le);
+        let setparams = args.iter().position(|a| a.starts_with("setparams"));
+        let upload = args.iter().position(|a| a.contains("hwupload"));
+        assert!(
+            args.iter().any(|a| a.starts_with("libplacebo=tonemapping")),
+            "{args:?}"
+        );
+        assert!(
+            setparams.is_some() && setparams < upload,
+            "setparams must precede the format conversion and hwupload: {args:?}"
         );
     }
 
