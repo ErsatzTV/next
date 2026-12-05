@@ -222,6 +222,7 @@ impl HwAccel for Cuda {
 
     fn format_filter(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         pixel_format: &PixelFormat,
         _state: &FrameState,
     ) -> Option<VideoFilter> {

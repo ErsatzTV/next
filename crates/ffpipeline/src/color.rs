@@ -148,7 +148,8 @@ impl FrameColor {
     }
 
     /// Sets all three values: the converter's defaults wash out 10-bit output.
-    pub(crate) fn to_vpp_amf(self, fallback: Self) -> String {
+    /// FFmpeg 9 renamed `primaries`/`trc` to `out_primaries`/`out_trc` with no aliases.
+    pub(crate) fn to_vpp_amf(self, fallback: Self, out_options: bool) -> String {
         let pick = |tag: ColorTag, fallback: ColorTag, map: fn(&str) -> Option<&'static str>| {
             let name = |tag: ColorTag| match tag {
                 ColorTag::Named(name) => map(name),
@@ -156,8 +157,9 @@ impl FrameColor {
             };
             name(tag).or_else(|| name(fallback)).unwrap_or("bt709")
         };
+        let prefix = if out_options { "out_" } else { "" };
         format!(
-            "color_profile={}:primaries={}:trc={}",
+            "color_profile={}:{prefix}primaries={}:{prefix}trc={}",
             pick(self.matrix, fallback.matrix, vpp_amf_profile),
             pick(self.primaries, fallback.primaries, vpp_amf_primaries),
             pick(self.transfer, fallback.transfer, vpp_amf_trc)
@@ -334,7 +336,11 @@ mod tests {
         "color_profile=bt709:primaries=bt709:trc=bt709"
     )]
     fn to_vpp_amf(#[case] color: FrameColor, #[case] fallback: FrameColor, #[case] expected: &str) {
-        assert_eq!(color.to_vpp_amf(fallback), expected);
+        assert_eq!(color.to_vpp_amf(fallback, false), expected);
+        let renamed = expected
+            .replace(":primaries=", ":out_primaries=")
+            .replace(":trc=", ":out_trc=");
+        assert_eq!(color.to_vpp_amf(fallback, true), renamed);
     }
 
     #[test]

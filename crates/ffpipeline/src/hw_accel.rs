@@ -78,6 +78,7 @@ pub trait HwAccel {
     }
     fn format_filter(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         _pixel_format: &PixelFormat,
         _state: &FrameState,
     ) -> Option<VideoFilter> {
