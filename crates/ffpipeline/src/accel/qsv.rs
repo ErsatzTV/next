@@ -171,6 +171,7 @@ impl HwAccel for Qsv {
 
     fn format_filter(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         pixel_format: &PixelFormat,
         _state: &FrameState,
     ) -> Option<VideoFilter> {
@@ -821,7 +822,7 @@ mod tests {
 
         assert!(qsv.accepts_upload_format(&PixelFormat::Bgra));
         assert!(
-            qsv.format_filter(&PixelFormat::Bgra, &make_frame_state())
+            qsv.format_filter(&ffmpeg_info, &PixelFormat::Bgra, &make_frame_state())
                 .is_none()
         );
         assert!(!qsv.can_convert_pixel_format(

@@ -157,7 +157,7 @@ impl FilterChain {
                 let fmt: Option<VideoFilter> = if initial_state.surface == FrameSurface::System {
                     Some(FormatFilter { format: *pf }.into())
                 } else if a.can_convert_pixel_format(ffmpeg_info, &initial_state.pixel_format, pf) {
-                    a.format_filter(pf, initial_state)
+                    a.format_filter(ffmpeg_info, pf, initial_state)
                 } else {
                     None
                 };
@@ -311,6 +311,11 @@ impl FilterChain {
                         .collect();
                     if matches!(best.kind, OverlayKind::Software(_)) {
                         Self::pin_limited_range(&mut best.secondary, sec_req.pixel_format);
+                    } else if sec_req.pixel_format.sampling() != Sampling::Rgb {
+                        Self::pin_limited_range_before_upload(
+                            &mut best.secondary,
+                            sec_req.pixel_format,
+                        );
                     }
 
                     // track all secondary surfaces
@@ -472,6 +477,17 @@ impl FilterChain {
         secondary.insert(index, LimitedRangeFilter.into());
     }
 
+    /// YUV hardware overlays (overlay_cuda) do not convert range; ffmpeg 9 negotiates full-range
+    /// uploads (8.x used limited). Overlays convert RGB uploads.
+    fn pin_limited_range_before_upload(secondary: &mut Vec<VideoFilter>, format: PixelFormat) {
+        if let Some(index) = secondary
+            .iter()
+            .rposition(|f| matches!(f, VideoFilter::Format(f) if f.format == format))
+        {
+            secondary.insert(index + 1, LimitedRangeFilter.into());
+        }
+    }
+
     fn transfer_surface(
         ffmpeg_info: &FfmpegInfo,
         accel: &Option<HardwareAccel>,
@@ -522,7 +538,7 @@ impl FilterChain {
             let hw_can_convert = |pf: &PixelFormat| {
                 accel.as_ref().is_none_or(|a| {
                     a.can_convert_pixel_format(ffmpeg_info, &current_state.pixel_format, pf)
-                        && a.format_filter(pf, current_state).is_some()
+                        && a.format_filter(ffmpeg_info, pf, current_state).is_some()
                 })
             };
 
@@ -622,7 +638,7 @@ impl FilterChain {
                     pixel_format,
                 ) =>
             {
-                if let Some(f) = a.format_filter(pixel_format, current_state) {
+                if let Some(f) = a.format_filter(ffmpeg_info, pixel_format, current_state) {
                     f.apply_to(current_state);
                     resolved.push(PipelineFilter::Video(f));
                 }
@@ -1478,6 +1494,55 @@ mod tests {
             "{sec}"
         );
         assert_eq!(sec.matches("format=").count(), 1, "{sec}");
+    }
+
+    fn cuda_overlay_secondary(overlay: PipelineFilter) -> String {
+        use crate::accel::cuda::Cuda;
+        use crate::capabilities::nvidia::NvidiaCapabilities;
+
+        let accel = HardwareAccel::Cuda(Cuda::new(
+            NvidiaCapabilities {
+                supported_decoders: HashMap::new(),
+                supported_encoders: HashMap::new(),
+                device_uuid: None,
+                encode_probe_error: None,
+            },
+            None,
+        ));
+        secondary_chain(
+            overlay,
+            Some(accel),
+            &ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]),
+            sdr_state(FrameSurface::Cuda, PixelFormat::Nv12),
+        )
+    }
+
+    #[test]
+    fn cuda_overlay_pins_limited_range_before_still_image_boundary() {
+        let sec = cuda_overlay_secondary(periodic_watermark(Vec::new()));
+
+        assert!(
+            sec.contains("setsar=1,format=yuva420p,format=color_ranges=tv,fade="),
+            "unexpected secondary: {sec}"
+        );
+        assert!(sec.ends_with(",hwupload_cuda[v_s0]"), "{sec}");
+        assert_eq!(sec.matches("color_ranges").count(), 1, "{sec}");
+    }
+
+    #[test]
+    fn cuda_overlay_pins_limited_range_before_upload() {
+        let sec = cuda_overlay_secondary(PipelineFilter::Overlay(OverlayFilter {
+            kind: SoftwareOverlay::default().into(),
+            secondary: Vec::new(),
+            secondary_initial_state: sdr_state(FrameSurface::System, PixelFormat::Rgba),
+            secondary_source: OverlaySource::Graphics(0),
+            location: None,
+        }));
+
+        assert_eq!(
+            sec,
+            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload_cuda[v_s0]"
+        );
     }
 
     #[test]

@@ -26,10 +26,12 @@ static KNOWN_FILTERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .collect::<Vec<&str>>()
 });
 
-/// filter presence alone cannot tell a patched build from upstream, so these
-/// filters also get their options probed
-static OPTION_PROBED_FILTERS: &[KnownVideoFilter] =
-    &[KnownVideoFilter::LibPlacebo, KnownVideoFilter::VppQsv];
+/// Filter presence alone cannot detect patched builds or renamed options.
+static OPTION_PROBED_FILTERS: &[KnownVideoFilter] = &[
+    KnownVideoFilter::LibPlacebo,
+    KnownVideoFilter::VppAmf,
+    KnownVideoFilter::VppQsv,
+];
 
 #[derive(Display, EnumIter, IntoStaticStr, Debug, PartialEq)]
 pub enum KnownHardwareAccel {

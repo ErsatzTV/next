@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Fixed
+- AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
+- CUDA: fix wrong color range on overlays with ffmpeg 9
 
 ## [0.2.10] - 2026-12-04
 ### Added

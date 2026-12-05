@@ -18,6 +18,8 @@ use crate::video_filter::{
     HwDownloadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp,
 };
 
+const VPP_AMF_OUT_PRIMARIES_OPTION: &str = "out_primaries";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Amf {
     pub capabilities: AmfCapabilities,
@@ -87,7 +89,7 @@ impl HwAccel for Amf {
                 && matches!(current_state.hdr_format, HdrFormat::Hdr10 | HdrFormat::Pq)
                 && self.output_format(format) == HwPixelFormat::Nv12 =>
             {
-                VppAmf::tonemap().into()
+                VppAmf::tonemap(ffmpeg_info).into()
             }
             _ => video_filter.clone(),
         }
@@ -152,11 +154,16 @@ impl HwAccel for Amf {
         })
     }
 
-    fn format_filter(&self, pixel_format: &PixelFormat, state: &FrameState) -> Option<VideoFilter> {
+    fn format_filter(
+        &self,
+        ffmpeg_info: &FfmpegInfo,
+        pixel_format: &PixelFormat,
+        state: &FrameState,
+    ) -> Option<VideoFilter> {
         if pixel_format.has_alpha() {
             None
         } else {
-            Some(VppAmf::format(*pixel_format, state).into())
+            Some(VppAmf::format(*pixel_format, state, ffmpeg_info).into())
         }
     }
 
@@ -242,6 +249,10 @@ impl HwAccel for Amf {
     }
 }
 
+fn out_color_options(ffmpeg_info: &FfmpegInfo) -> bool {
+    ffmpeg_info.has_video_filter_option(&KnownVideoFilter::VppAmf, VPP_AMF_OUT_PRIMARIES_OPTION)
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VppAmf {
     pub(crate) tonemap: bool,
@@ -260,14 +271,20 @@ impl VppAmf {
 
     /// With no output color, the converter washes out 10-bit output (runtime 1.5.3). 8-bit is
     /// not affected, so set it only for 10-bit.
-    pub(crate) fn format(format: PixelFormat, state: &FrameState) -> VppAmf {
+    pub(crate) fn format(
+        format: PixelFormat,
+        state: &FrameState,
+        ffmpeg_info: &FfmpegInfo,
+    ) -> VppAmf {
         let color = (format.bit_depth() > 8).then(|| {
             let fallback = match state.hdr_format {
                 HdrFormat::None => FrameColor::bt709(),
                 HdrFormat::Hlg => FrameColor::hlg(),
                 HdrFormat::Pq | HdrFormat::Hdr10 | HdrFormat::Dv5 => FrameColor::hdr10(),
             };
-            state.color.to_vpp_amf(fallback)
+            state
+                .color
+                .to_vpp_amf(fallback, out_color_options(ffmpeg_info))
         });
         VppAmf {
             format: Some(format),
@@ -277,11 +294,13 @@ impl VppAmf {
     }
 
     /// PQ to bt709 conversion. Only nv12 output maps the gamut correctly.
-    pub(crate) fn tonemap() -> VppAmf {
+    pub(crate) fn tonemap(ffmpeg_info: &FfmpegInfo) -> VppAmf {
         VppAmf {
             tonemap: true,
             format: Some(PixelFormat::Nv12),
-            color: Some(FrameColor::bt709().to_vpp_amf(FrameColor::bt709())),
+            color: Some(
+                FrameColor::bt709().to_vpp_amf(FrameColor::bt709(), out_color_options(ffmpeg_info)),
+            ),
             ..VppAmf::default()
         }
     }
@@ -296,8 +315,10 @@ impl VppAmf {
             size: self.size.or(next.size),
             // later format conversion wins
             format: next.format.or(self.format),
-            color: if self.tonemap || next.tonemap {
-                Self::tonemap().color
+            color: if next.tonemap {
+                next.color.clone()
+            } else if self.tonemap {
+                self.color.clone()
             } else {
                 next.color.clone().or(self.color.clone())
             },
@@ -386,6 +407,23 @@ mod tests {
                 .into(),
             video_filters: HashSet::from([KnownVideoFilter::VppAmf.to_string()]),
             ..Default::default()
+        }
+    }
+
+    fn make_ffmpeg_9_info() -> FfmpegInfo {
+        let options = [
+            "color_profile",
+            "out_primaries",
+            "out_trc",
+            "in_primaries",
+            "in_trc",
+        ];
+        FfmpegInfo {
+            video_filter_options: HashMap::from([(
+                KnownVideoFilter::VppAmf.to_string(),
+                options.map(String::from).into(),
+            )]),
+            ..make_ffmpeg_info()
         }
     }
 
@@ -780,7 +818,7 @@ mod tests {
             width: 1920,
             height: 1080,
         });
-        let fused = scale.fuse(&VppAmf::tonemap()).unwrap();
+        let fused = scale.fuse(&VppAmf::tonemap(&make_ffmpeg_info())).unwrap();
         assert_eq!(
             fused.as_arg().as_deref(),
             Some(
@@ -788,7 +826,7 @@ mod tests {
             )
         );
 
-        let fused = VppAmf::tonemap().fuse(&scale).unwrap();
+        let fused = VppAmf::tonemap(&make_ffmpeg_info()).fuse(&scale).unwrap();
         assert_eq!(fused.size, scale.size);
         assert!(fused.tonemap);
 
@@ -802,8 +840,8 @@ mod tests {
 
     #[test]
     fn tonemap_does_not_fuse_with_non_nv12_format() {
-        let tonemap = VppAmf::tonemap();
-        let p010 = VppAmf::format(PixelFormat::P010, &hdr_amf_state());
+        let tonemap = VppAmf::tonemap(&make_ffmpeg_info());
+        let p010 = VppAmf::format(PixelFormat::P010, &hdr_amf_state(), &make_ffmpeg_info());
         assert!(tonemap.fuse(&p010).is_none());
         assert!(
             p010.fuse(&tonemap)
@@ -822,19 +860,19 @@ mod tests {
     #[test]
     fn ten_bit_format_sets_output_color() {
         assert_eq!(
-            VppAmf::format(PixelFormat::P010, &sdr_amf_state())
+            VppAmf::format(PixelFormat::P010, &sdr_amf_state(), &make_ffmpeg_info())
                 .as_arg()
                 .as_deref(),
             Some("vpp_amf=format=p010:color_profile=bt709:primaries=bt709:trc=bt709")
         );
         assert_eq!(
-            VppAmf::format(PixelFormat::P010, &hdr_amf_state())
+            VppAmf::format(PixelFormat::P010, &hdr_amf_state(), &make_ffmpeg_info())
                 .as_arg()
                 .as_deref(),
             Some("vpp_amf=format=p010:color_profile=bt2020:primaries=bt2020:trc=smpte2084")
         );
         assert_eq!(
-            VppAmf::format(PixelFormat::Nv12, &sdr_amf_state())
+            VppAmf::format(PixelFormat::Nv12, &sdr_amf_state(), &make_ffmpeg_info())
                 .as_arg()
                 .as_deref(),
             Some("vpp_amf=format=nv12")
@@ -847,11 +885,35 @@ mod tests {
             width: 1920,
             height: 1080,
         });
-        let p010 = VppAmf::format(PixelFormat::P010, &sdr_amf_state());
+        let p010 = VppAmf::format(PixelFormat::P010, &sdr_amf_state(), &make_ffmpeg_info());
         let expected = Some(
             "vpp_amf=w=1920:h=1080:format=p010:color_profile=bt709:primaries=bt709:trc=bt709,setsar=1",
         );
         assert_eq!(scale.fuse(&p010).unwrap().as_arg().as_deref(), expected);
         assert_eq!(p010.fuse(&scale).unwrap().as_arg().as_deref(), expected);
+    }
+
+    #[test]
+    fn ffmpeg_9_uses_renamed_output_color_options() {
+        let ffmpeg_info = make_ffmpeg_9_info();
+        assert_eq!(
+            VppAmf::format(PixelFormat::P010, &hdr_amf_state(), &ffmpeg_info)
+                .as_arg()
+                .as_deref(),
+            Some("vpp_amf=format=p010:color_profile=bt2020:out_primaries=bt2020:out_trc=smpte2084")
+        );
+
+        let scale = VppAmf::scale(FrameSize {
+            width: 1920,
+            height: 1080,
+        });
+        let p010 = VppAmf::format(PixelFormat::P010, &hdr_amf_state(), &ffmpeg_info);
+        let fused = p010.fuse(&VppAmf::tonemap(&ffmpeg_info)).unwrap();
+        assert_eq!(
+            scale.fuse(&fused).unwrap().as_arg().as_deref(),
+            Some(
+                "vpp_amf=w=1920:h=1080:format=nv12:color_profile=bt709:out_primaries=bt709:out_trc=bt709,setsar=1"
+            )
+        );
     }
 }
