@@ -2,19 +2,19 @@
 # usage: ffmpeg-pin.sh [check | update <tag>]
 # prints "<tag> <repo> <image>" for the ErsatzTV-ffmpeg build pinned in .github/ffmpeg.json
 # check: also verifies the pin against GitHub and GHCR, and that docker/Dockerfile defaults to it
-# update: pins <tag> (X.Y.Z-N or X.Y.Z-<sha8>-develop) in .github/ffmpeg.json and docker/Dockerfile, then checks
+# update: pins <tag> (X.Y[.Z]-N or X.Y[.Z]-<sha8>-develop) in .github/ffmpeg.json and docker/Dockerfile, then checks
 set -euo pipefail
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 pin="$root/.github/ffmpeg.json"
 
 locate() {
-  if [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+  if [[ "$1" =~ ^[0-9]+(\.[0-9]+){1,2}-[0-9]+$ ]]; then
     repo=ErsatzTV/ErsatzTV-ffmpeg image=ghcr.io/ersatztv/ersatztv-ffmpeg
-  elif [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}-develop$ ]]; then
+  elif [[ "$1" =~ ^[0-9]+(\.[0-9]+){1,2}-[0-9a-f]{8}-develop$ ]]; then
     repo=ErsatzTV/ffmpeg-develop-builds image=ghcr.io/ersatztv/ersatztv-ffmpeg-develop
   else
-    echo "unrecognized ffmpeg tag '$1'; expected X.Y.Z-N or X.Y.Z-<sha8>-develop" >&2
+    echo "unrecognized ffmpeg tag '$1'; expected X.Y[.Z]-N or X.Y[.Z]-<sha8>-develop" >&2
     exit 1
   fi
 }

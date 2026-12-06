@@ -52,7 +52,7 @@ jobs:
           ffmpeg_pin="$(.github/scripts/ffmpeg-pin.sh check)" || fail "ffmpeg pin check failed"
           read -r ffmpeg_tag _ <<< "$ffmpeg_pin"
           # a release must bundle an immutable ErsatzTV-ffmpeg release, never a pruneable develop build
-          [[ "$ffmpeg_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || fail "ffmpeg pin $ffmpeg_tag is not an ErsatzTV-ffmpeg release; pin X.Y.Z-N in .github/ffmpeg.json first"
+          [[ "$ffmpeg_tag" =~ ^[0-9]+(\.[0-9]+){1,2}-[0-9]+$ ]] || fail "ffmpeg pin $ffmpeg_tag is not an ErsatzTV-ffmpeg release; pin X.Y[.Z]-N in .github/ffmpeg.json first"
           if is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null) && [[ "$is_draft" != "true" ]]; then
             fail "$TAG is already published"
           fi
