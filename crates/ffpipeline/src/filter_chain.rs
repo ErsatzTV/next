@@ -35,7 +35,12 @@ pub(crate) struct FilterChain {
     video_label: String,
     audio_complex_filter: String,
     video_complex_filter: String,
+    strip_hdr_side_data: bool,
 }
+
+// Tonemap filters don't clear HDR side data on their output link, which libx264, libx265 and
+// nvenc write as SEI; sidedata clears both frame and link.
+const STRIP_HDR_SIDE_DATA: &str = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL";
 
 impl FilterChain {
     pub(crate) fn new(filters: Vec<PipelineFilter>) -> FilterChain {
@@ -46,6 +51,7 @@ impl FilterChain {
             video_label: String::new(),
             audio_complex_filter: String::new(),
             video_complex_filter: String::new(),
+            strip_hdr_side_data: false,
         }
     }
 
@@ -372,6 +378,8 @@ impl FilterChain {
 
         self.filters = resolved;
         self.surfaces = surfaces;
+        self.strip_hdr_side_data = initial_state.hdr_format != HdrFormat::None
+            && current_state.hdr_format == HdrFormat::None;
     }
 
     /// saves a pad pass; on Mesa, a software pad
@@ -950,6 +958,10 @@ impl FilterChain {
                     }
                     _ => {}
                 }
+            }
+
+            if self.strip_hdr_side_data {
+                pending.push(String::from(STRIP_HDR_SIDE_DATA));
             }
 
             if !pending.is_empty() {
@@ -2687,6 +2699,52 @@ mod tests {
             "first video filter should be TonemapVaapi, got {:?}",
             video_filters[0].as_arg()
         );
+    }
+
+    #[test]
+    fn build_strips_hdr_side_data_only_after_tonemap() {
+        let fps = || -> VideoFilter {
+            crate::video_filter::FpsFilter {
+                frame_rate: crate::frame_rate::FrameRate::parse_target("30"),
+            }
+            .into()
+        };
+        let tonemap: VideoFilter = ToneMapFilter {
+            algorithm: Some(String::from("hable")),
+            output_format: PixelFormat::Yuv420p,
+        }
+        .into();
+        let hdr = FrameState {
+            surface: FrameSurface::System,
+            pixel_format: PixelFormat::Yuv420p10le,
+            ..hdr_vaapi_state()
+        };
+        let sdr = sdr_state(FrameSurface::System, PixelFormat::Yuv420p);
+
+        for (filters, state, expect_strip) in
+            [(vec![tonemap, fps()], hdr, true), (vec![fps()], sdr, false)]
+        {
+            let mut chain =
+                FilterChain::new(filters.into_iter().map(PipelineFilter::Video).collect());
+            chain.resolve(
+                &FfmpegInfo::default(),
+                &None,
+                &VideoFilterOptions::default(),
+                &state,
+                &EncoderTarget {
+                    surface: FrameSurface::System,
+                    pixel_format: Some(PixelFormat::Yuv420p),
+                    also_accepts: Vec::new(),
+                },
+            );
+            chain.build("0:a", "0:v", None, &[]);
+            let filter_complex = &chain.as_arg()[1];
+            assert_eq!(
+                filter_complex.ends_with(&format!("{STRIP_HDR_SIDE_DATA}[v]")),
+                expect_strip,
+                "{filter_complex}"
+            );
+        }
     }
 
     #[test]

@@ -410,6 +410,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     }
     if source_is_hdr {
         assert_sdr_output(&output_probe);
+        assert_no_hdr_side_data(&test_env.ffprobe, &segment).await;
     }
     args
 }
@@ -2190,6 +2191,36 @@ pub fn assert_accel_usage(
         assert_eq!(
             actual, expected,
             "{accel} reports it cannot encode {bit_depth}-bit {format} but the pipeline used {actual}"
+        );
+    }
+}
+
+// tonemapped SDR output can still carry HDR10 SEI from the filter graph's output link
+pub async fn assert_no_hdr_side_data(ffprobe: &Path, path: &Path) {
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        ersatztv_core::process::command(ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args(["-read_intervals", "%+#5", "-show_entries"])
+            .args(["frame_side_data=side_data_type:stream_side_data=side_data_type"])
+            .args(["-of", "csv=p=0"])
+            .arg(path)
+            .output(),
+    )
+    .await
+    .expect("side data probe timed out")
+    .expect("failed to run ffprobe");
+    assert!(
+        output.status.success(),
+        "side data probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let side_data = String::from_utf8_lossy(&output.stdout);
+    for hdr in ["Mastering display metadata", "Content light level metadata"] {
+        assert!(
+            !side_data.contains(hdr),
+            "SDR output still carries HDR side data: {}",
+            side_data.trim()
         );
     }
 }
