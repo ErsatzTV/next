@@ -1,14 +1,23 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ersatztv::config::ChannelConfig;
 use ersatztv::error::LineupError;
+use ersatztv_core::READY_FILE_TIMEOUT;
 use serde::Deserialize;
 
 #[derive(Deserialize, Default)]
 struct ConfigHint {
     #[serde(default)]
     normalization: NormalizationHint,
+    #[serde(default)]
+    session: SessionHint,
+}
+
+#[derive(Deserialize, Default)]
+struct SessionHint {
+    ready_segment_count: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -35,6 +44,7 @@ struct BitrateHint {
 pub struct StreamHints {
     pub bandwidth_bps: u32,
     pub converts_subtitles: bool,
+    pub ready_timeout: Duration,
 }
 
 pub struct ChannelModel {
@@ -133,6 +143,15 @@ impl ChannelModel {
         let converts_subtitles = hint
             .as_ref()
             .is_some_and(|h| h.normalization.subtitle.mode.as_deref() == Some("convert"));
+        let ready_timeout = hint
+            .as_ref()
+            .and_then(|h| h.session.ready_segment_count)
+            .map(|count| {
+                // playlist publishes 12s ahead of real time, so segments above 4 add ~4s each
+                let extra = u64::from(count.saturating_sub(4));
+                READY_FILE_TIMEOUT + Duration::from_secs(extra * 4)
+            })
+            .unwrap_or(READY_FILE_TIMEOUT);
         let bandwidth_bps = hint
             .map(|h| {
                 let video = h.normalization.video.bitrate_kbps.unwrap_or(4000);
@@ -144,6 +163,7 @@ impl ChannelModel {
         StreamHints {
             bandwidth_bps,
             converts_subtitles,
+            ready_timeout,
         }
     }
 }
@@ -203,5 +223,32 @@ mod tests {
 
         assert!(hints.converts_subtitles);
         assert_eq!(hints.bandwidth_bps, (8000 + 192) * 1100);
+    }
+
+    #[test]
+    fn ready_timeout_scales_above_four_segments() {
+        let folder = tempfile::tempdir().unwrap();
+        let timeout = |base, overlay| {
+            model(folder.path(), base, overlay)
+                .stream_hints()
+                .ready_timeout
+        };
+
+        assert_eq!(timeout("{}", None), READY_FILE_TIMEOUT);
+        assert_eq!(
+            timeout(r#"{"session":{"ready_segment_count":4}}"#, None),
+            READY_FILE_TIMEOUT
+        );
+        assert_eq!(
+            timeout(r#"{"session":{"ready_segment_count":10}}"#, None),
+            READY_FILE_TIMEOUT + Duration::from_secs(24)
+        );
+        assert_eq!(
+            timeout(
+                r#"{"session":{"ready_segment_count":3}}"#,
+                Some(r#"{"session":{"ready_segment_count":7}}"#)
+            ),
+            READY_FILE_TIMEOUT + Duration::from_secs(12)
+        );
     }
 }

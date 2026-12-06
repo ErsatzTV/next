@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ersatztv::error::LineupError;
-use ersatztv_core::{HEARTBEAT_FILE_NAME, READY_FILE_NAME, SHUTDOWN_DEADLINE};
+use ersatztv_core::{READY_FILE_NAME, SHUTDOWN_DEADLINE, empty_folder};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -36,15 +36,14 @@ impl ChannelSession {
             .map_err(LineupError::Io)?;
 
         let (ready_sender, ready_receiver) = watch::channel(false);
-        let ready_file = channel.output_folder().join(READY_FILE_NAME);
-        let heartbeat_file = channel.output_folder().join(HEARTBEAT_FILE_NAME);
+        let output_folder = channel.output_folder().to_path_buf();
+        let ready_file = output_folder.join(READY_FILE_NAME);
         let channel_number = channel.number().to_owned();
 
         tracker.spawn(async move {
-            let ready_file_clone = ready_file.clone();
             let watcher = tokio::spawn(async move {
                 loop {
-                    if tokio::fs::metadata(&ready_file_clone).await.is_ok() {
+                    if tokio::fs::metadata(&ready_file).await.is_ok() {
                         let _ = ready_sender.send(true);
                         return;
                     }
@@ -61,15 +60,13 @@ impl ChannelSession {
             }
             watcher.abort();
             log::debug!("channel {} exited", channel_number);
-            active.lock().await.remove(&channel_number);
 
-            if ready_file.exists() {
-                let _ = tokio::fs::remove_file(&ready_file).await;
+            // clean before removing from active so a newly spawned session can't race cleanup
+            let mut active = active.lock().await;
+            if output_folder.exists() {
+                let _ = empty_folder(&output_folder).await;
             }
-
-            if heartbeat_file.exists() {
-                let _ = tokio::fs::remove_file(&heartbeat_file).await;
-            }
+            active.remove(&channel_number);
         });
 
         Ok(ChannelSession {

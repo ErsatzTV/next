@@ -16,8 +16,8 @@ use clap::{Parser, Subcommand};
 use ersatztv::error::LineupError;
 use ersatztv_core::process::{kill_descendants_on_exit, shutdown_signal};
 use ersatztv_core::{
-    HEARTBEAT_FILE_NAME, PLAYLIST_FILE_NAME, READY_FILE_TIMEOUT, SHUTDOWN_DEADLINE,
-    SUBTITLE_PLAYLIST_FILE_NAME, empty_folder,
+    HEARTBEAT_FILE_NAME, PLAYLIST_FILE_NAME, SHUTDOWN_DEADLINE, SUBTITLE_PLAYLIST_FILE_NAME,
+    empty_folder,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -161,7 +161,7 @@ async fn run() -> Result<(), LineupError> {
                         ))
                         .service(tower_http::services::ServeDir::new(&output_folder)),
                 )
-                .layer(axum::middleware::from_fn(fix_content_types))
+                .layer(axum::middleware::from_fn(set_playlist_headers))
                 .layer(CorsLayer::permissive())
                 .with_state(Arc::clone(&state));
 
@@ -236,10 +236,10 @@ async fn stream(
     };
 
     let wait = ready_receiver.wait_for(|&r| r);
-    match tokio::time::timeout(READY_FILE_TIMEOUT, wait).await {
+    match tokio::time::timeout(stream_hints.ready_timeout, wait).await {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => return Err(LineupError::ChannelNotReady), // child died
-        Err(_) => return Err(LineupError::ChannelNotReady),     // 30s deadline
+        Err(_) => return Err(LineupError::ChannelNotReady),     // ready deadline
     }
 
     let content = get_multi_variant(channel, stream_hints, request.headers());
@@ -261,16 +261,22 @@ struct LineupState {
     tracker: TaskTracker,
 }
 
-async fn fix_content_types(
+async fn set_playlist_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let is_m3u8 = request.uri().path().ends_with(".m3u8");
     let mut response = next.run(request).await;
-    if is_m3u8 && let Ok(value) = "application/vnd.apple.mpegurl".parse() {
-        response
-            .headers_mut()
-            .insert(axum::http::header::CONTENT_TYPE, value);
+    if is_m3u8 {
+        let headers = response.headers_mut();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
     }
     response
 }

@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - CUDA: fix wrong color range on overlays with ffmpeg 9
 - VAAPI: fix HDR tonemapping failing on PQ content without mastering display metadata
 - Fix HDR10 metadata leaking into tonemapped SDR output
+- Fix channels stopping early on idle timeout on exFAT/FAT32 drives or skewed filesystem clocks
+- Standalone server: fix stale playlists being cached or served after a channel stops
+- Standalone server: fix startup timeout when `session.ready_segment_count` is above 4
 
 ## [0.2.10] - 2026-12-04
 ### Added
