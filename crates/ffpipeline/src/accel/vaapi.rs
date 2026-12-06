@@ -160,7 +160,9 @@ impl HwAccel for Vaapi {
 
                 let mut tonemap_options = vec![];
 
-                if matches!(current_state.hdr_format, HdrFormat::Pq | HdrFormat::Hdr10) {
+                // tonemap_vaapi fails without mastering display metadata, so PQ-only input
+                // takes the software tonemap.
+                if current_state.hdr_format == HdrFormat::Hdr10 {
                     tonemap_options.push(KnownVideoFilter::TonemapVaapi);
                 }
 
@@ -802,6 +804,37 @@ mod tests {
                         available && flags & (1 << flag) != 0
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn tonemap_vaapi_requires_mastering_display_metadata() {
+        let mut vaapi = make_vaapi();
+        vaapi
+            .capabilities
+            .can_hdr_to_sdr_tonemap
+            .insert(libva_sys::VA_FOURCC_P010);
+        let info = make_ffmpeg_info(&[KnownVideoFilter::TonemapVaapi]);
+        let filter = VideoFilter::ToneMap(ToneMapFilter {
+            algorithm: None,
+            output_format: PixelFormat::Nv12,
+        });
+
+        for (hdr_format, expect_vaapi) in [(HdrFormat::Hdr10, true), (HdrFormat::Pq, false)] {
+            let state = FrameState {
+                pixel_format: PixelFormat::P010,
+                hdr_format,
+                ..make_frame_state()
+            };
+            let result = vaapi.best_filter(&filter, &info, &state, &VideoFilterOptions::default());
+            assert_eq!(
+                matches!(result, VideoFilter::TonemapVaapi(_)),
+                expect_vaapi,
+                "{hdr_format:?}"
+            );
+            if !expect_vaapi {
+                assert!(matches!(result, VideoFilter::ToneMap(_)), "{hdr_format:?}");
             }
         }
     }

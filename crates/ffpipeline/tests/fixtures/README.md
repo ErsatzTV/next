@@ -109,6 +109,7 @@ a mono 440 Hz tone. 10-bit sources are `testsrc` at 24 fps with silent stereo.
 | `1080p_hevc_10_hdr.ts` | HDR10 (PQ, BT.2020, mastering display and MaxCLL SEI) `smptehdbars`. Converted to the BT.2020 matrix, unlike the other bars fixtures | `tonemap_hdr*`, `custom_frame_rate` |
 | `1080p_hevc_10_hdr_4x3.ts` | 1440x1080 centre cut of `1080p_hevc_10_hdr.ts`, audio copied: HDR that needs pillarboxing | `tonemap_hdr*`, `pad_color`, vaapi `pad_*` |
 | `1080p_hevc_10_hdr_scope.ts` | 1920x800 HDR10: HDR that needs letterboxing | `pad_color`, vaapi `pad_*` |
+| `1080p_hevc_10_pq.ts` | PQ (BT.2020) `smptehdbars` without mastering display or MaxCLL SEI, made like `2160p_hevc_10_hdr.ts` at 1080p. `tonemap_vaapi` rejects it | `tonemap_source`, vaapi `tonemap_path` |
 | `1080p_hevc_10_bt2020_4x3.ts` | 1440x1080 BT.2020 SDR (`bt2020-10` transfer), which must not be tonemapped | `pad_color` |
 | `1080p_av1_10_hdr.mkv` | AV1 Main 10 HDR10 (SVT-AV1), 1 kHz tone | `tonemap_hdr` |
 | `1080p_hevc_10_dv5.mp4` | Dolby Vision profile 5 (IPT-C2, full range, no HDR10 fallback) | `tonemap_dv`, `copy_dv5` |

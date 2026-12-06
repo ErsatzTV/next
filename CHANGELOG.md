@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
 - CUDA: fix wrong color range on overlays with ffmpeg 9
+- VAAPI: fix HDR tonemapping failing on PQ content without mastering display metadata
 
 ## [0.2.10] - 2026-12-04
 ### Added

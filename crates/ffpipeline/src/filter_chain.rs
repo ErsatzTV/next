@@ -1639,7 +1639,7 @@ mod tests {
             surface: FrameSurface::Vaapi,
             pixel_format: PixelFormat::P010,
             color: FrameColor::default(),
-            hdr_format: HdrFormat::Pq,
+            hdr_format: HdrFormat::Hdr10,
             rotation: None,
             decoder_frames: false,
             sar_written: false,
