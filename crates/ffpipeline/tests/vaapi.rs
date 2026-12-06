@@ -12,7 +12,7 @@ use ffpipeline::capabilities::vulkan::VulkanCapabilities;
 use ffpipeline::ffmpeg_info::{KnownHardwareAccel, KnownVideoFilter};
 use ffpipeline::frame_size::FrameSize;
 use ffpipeline::hw_accel::HardwareAccel;
-use ffpipeline::pipeline::AudioFormat;
+use ffpipeline::pipeline::{AudioFormat, PixelFormat};
 use rstest::rstest;
 
 fn find_vaapi_device() -> Option<PathBuf> {
@@ -202,4 +202,80 @@ async fn pad_tonemap_libplacebo(
             "pad was not folded into libplacebo: {args}"
         );
     }
+}
+
+/// Each VAAPI tonemap path, with the ones preferred over it hidden. `tonemap_vaapi`
+/// rejects frames without mastering display metadata, so PQ-only input must skip it.
+#[rstest]
+#[tokio::test]
+#[ignore]
+async fn tonemap_path(
+    #[values("libplacebo", "tonemap_opencl", "tonemap_vaapi")] path: &'static str,
+    #[values("1080p_hevc_10_hdr.ts", "1080p_hevc_10_pq.ts")] src: &'static str,
+    #[values(("h264", 8), ("hevc", 10))] vf: (&'static str, u8),
+) {
+    let mut test_case = common::shared::tonemap(
+        src,
+        "1280x720".parse().unwrap(),
+        vf,
+        AudioFormat::Aac,
+        false,
+    );
+    test_case.params.disabled_filters = match path {
+        "libplacebo" => vec![],
+        "tonemap_opencl" => vec!["libplacebo"],
+        _ => vec!["libplacebo", "tonemap_opencl"],
+    };
+    let has_metadata = src != "1080p_hevc_10_pq.ts";
+    let Some((env, vaapi, args)) = run_vaapi_test_case(test_case).await else {
+        return;
+    };
+    let info = &env.ffmpeg_info;
+    let args = args.join(" ");
+
+    let capable = match path {
+        "libplacebo" => {
+            vf.1 == 8
+                && vaapi
+                    .vulkan_capabilities
+                    .as_ref()
+                    .is_some_and(|vk| vk.can_import_drm_prime())
+                && info.has_hw_accel(&KnownHardwareAccel::Vulkan)
+                && info.libplacebo_imports_vulkan()
+                && info.has_video_filter(&KnownVideoFilter::ScaleVulkan)
+        }
+        "tonemap_opencl" => {
+            vaapi.capabilities.can_map_to_opencl()
+                && vaapi.opencl_capabilities.can_tonemap()
+                && info.has_video_filter(&KnownVideoFilter::TonemapOpencl)
+        }
+        _ => {
+            let p010 = PixelFormat::P010;
+            has_metadata
+                && info.has_video_filter(&KnownVideoFilter::TonemapVaapi)
+                && if vf.1 == 8 {
+                    vaapi.capabilities.can_hdr_to_sdr_tonemap(&p010)
+                } else {
+                    vaapi.capabilities.can_hdr_to_hdr_tonemap(&p010)
+                }
+        }
+    };
+    let used = args.contains(if path == "libplacebo" {
+        "libplacebo="
+    } else {
+        path
+    });
+    if capable {
+        assert!(
+            used,
+            "{path} is available but the pipeline did not use it: {args}"
+        );
+    }
+    if !has_metadata {
+        assert!(
+            !args.contains("tonemap_vaapi"),
+            "PQ without metadata reached tonemap_vaapi: {args}"
+        );
+    }
+    eprintln!("{path} {src} {vf:?}: capable={capable} used={used}");
 }

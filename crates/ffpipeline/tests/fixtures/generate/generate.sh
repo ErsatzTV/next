@@ -274,6 +274,10 @@ gen_1080p_hevc_10_hdr_4x3.ts() {
         -pix_fmt yuv420p10le -x265-params "log-level=0:$HDR10" -c:a copy "$out/1080p_hevc_10_hdr_4x3.ts"
 }
 gen_1080p_hevc_10_hdr_scope.ts() { bars_hevc 1080p_hevc_10_hdr_scope.ts 1920x800 "$HDR10"; }
+gen_1080p_hevc_10_pq.ts() {
+    bars_hevc 1080p_hevc_10_pq.ts 1920x1080 "$BT2020:transfer=smpte2084" ultrafast "" \
+        scale=out_color_matrix=bt2020
+}
 gen_1080p_hevc_10_bt2020_4x3.ts() {
     bars_hevc 1080p_hevc_10_bt2020_4x3.ts 1440x1080 "$BT2020:transfer=bt2020-10"
 }

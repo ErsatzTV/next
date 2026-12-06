@@ -475,7 +475,8 @@ macro_rules! shared_tests {
         #[::tokio::test]
         #[ignore]
         async fn tonemap_source(
-            #[values("2160p_hevc_10_hdr.ts", "1080p_hevc_10_hlg.ts")] src: &'static str,
+            #[values("2160p_hevc_10_hdr.ts", "1080p_hevc_10_hlg.ts", "1080p_hevc_10_pq.ts")]
+            src: &'static str,
             #[values(("h264", 8), ("hevc", 10))] vf: (&'static str, u8),
         ) {
             $crate::common::shared::run(

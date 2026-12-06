@@ -28,6 +28,8 @@ pub enum Fact {
     StreamSideData,
     /// frame side data types that must be present on at least one frame
     FrameSideData,
+    /// frame side data types that no frame may carry
+    AbsentFrameSideData,
     /// Dolby Vision profile.compatibility id, plus `+el` for an enhancement layer
     DolbyVision,
     Rotation,
@@ -301,6 +303,14 @@ const FIXTURES: &[Expectation] = &[
             (Video, "hevc Main 10 1920x1080 1:1 yuv420p10le 24/1"),
             HDR10,
             HDR10_SEI,
+        ],
+    ),
+    (
+        "1080p_hevc_10_pq.ts",
+        &[
+            (Video, "hevc Main 10 1920x1080 1:1 yuv420p10le 24/1"),
+            HDR10,
+            (AbsentFrameSideData, HDR10_SEI.1),
         ],
     ),
     (
@@ -612,7 +622,7 @@ impl Probe<'_> {
             StreamSideData => self.stream("video").map_or("none".into(), |s| {
                 side_data_types(&s["side_data_list"]).join(", ")
             }),
-            FrameSideData => {
+            FrameSideData | AbsentFrameSideData => {
                 let types: BTreeSet<String> = self
                     .video_frames()
                     .iter()
@@ -777,12 +787,16 @@ fn side_data_types(list: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Side data facts list what must be present; others must match exactly.
+/// Side data facts list what must be present (or absent); others must match exactly.
 fn matches(fact: Fact, actual: &str, expected: &str) -> bool {
     match fact {
         StreamSideData | FrameSideData => {
             let actual: Vec<&str> = actual.split(", ").collect();
             expected.split(", ").all(|e| actual.contains(&e))
+        }
+        AbsentFrameSideData => {
+            let actual: Vec<&str> = actual.split(", ").collect();
+            expected.split(", ").all(|e| !actual.contains(&e))
         }
         _ => actual == expected,
     }
@@ -831,6 +845,7 @@ pub fn parse_fact(name: &str) -> Option<Fact> {
         Color,
         StreamSideData,
         FrameSideData,
+        AbsentFrameSideData,
         DolbyVision,
         Rotation,
         Frames,
