@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ersatztv_channel::config::{PLAYLIST_WINDOW_SEGMENTS, SessionConfig};
 use ersatztv_channel::error::{ChannelError, IoContext};
@@ -59,7 +59,8 @@ pub struct PlaylistManager {
     generated_subtitle_playlist_file: String,
     ffmpeg_playlist_file: String,
     ready: bool,
-    ready_at: Option<Instant>,
+    last_activity: Option<Instant>,
+    last_heartbeat_mtime: Option<SystemTime>,
     ready_segment_count: usize,
     idle_timeout: Option<Duration>,
 
@@ -114,7 +115,8 @@ impl PlaylistManager {
             ffmpeg_playlist_file: output_files.ffmpeg_playlist_file,
             generated_subtitle_playlist_file: output_files.generated_subtitle_playlist_file,
             ready: false,
-            ready_at: None,
+            last_activity: None,
+            last_heartbeat_mtime: None,
             ready_segment_count: session.ready_segment_count(),
             idle_timeout: session.idle_timeout(),
 
@@ -321,31 +323,31 @@ impl PlaylistManager {
                 .await
                 .io_context("publish the ready signal", &self.ready_file)?;
             self.ready = true;
-            self.ready_at = Some(Instant::now());
+            self.last_activity.get_or_insert_with(Instant::now);
         }
 
         let Some(idle_timeout) = self.idle_timeout else {
             return Ok(());
         };
 
-        let idle = match tokio::fs::metadata(&self.heartbeat_file).await {
-            Ok(metadata) => Some(
-                metadata
-                    .modified()
-                    .io_context(
-                        "read the modified time of the heartbeat file",
-                        &self.heartbeat_file,
-                    )?
-                    .elapsed()
-                    .unwrap_or(Duration::MAX),
-            ),
-            // no client ever arrived
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.ready_at.map(|t| t.elapsed())
+        // track changes monotonically so filesystem clock skew and rounding don't affect idle time
+        match tokio::fs::metadata(&self.heartbeat_file).await {
+            Ok(metadata) => {
+                let modified = metadata.modified().io_context(
+                    "read the modified time of the heartbeat file",
+                    &self.heartbeat_file,
+                )?;
+                if self.last_heartbeat_mtime != Some(modified) {
+                    self.last_heartbeat_mtime = Some(modified);
+                    self.last_activity = Some(Instant::now());
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).io_context("stat the heartbeat file", &self.heartbeat_file),
-        };
-        self.timeout = idle.is_some_and(|i| i > idle_timeout);
+        }
+        self.timeout = self
+            .last_activity
+            .is_some_and(|t| t.elapsed() > idle_timeout);
 
         Ok(())
     }
@@ -655,7 +657,8 @@ mod tests {
         assert!(pm.ready);
         assert!(!pm.timeout);
 
-        pm.ready_at = Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT + Duration::from_secs(1));
+        pm.last_activity =
+            Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT + Duration::from_secs(1));
         pm.update().await.unwrap();
         assert!(pm.timeout);
 
@@ -664,6 +667,54 @@ mod tests {
             .unwrap();
         pm.update().await.unwrap();
         assert!(!pm.timeout);
+    }
+
+    #[tokio::test]
+    async fn skewed_heartbeat_mtime_tracks_changes_monotonically() {
+        let now = OffsetDateTime::now_utc();
+        let offsets = [
+            SystemTime::now() + Duration::from_hours(8),
+            SystemTime::now() - Duration::from_hours(8),
+        ];
+
+        for skewed in offsets {
+            let folder = tempfile::tempdir().unwrap();
+            let mut pm = playlist_manager(folder.path(), now - Duration::from_mins(1));
+            write_ffmpeg_segments(
+                folder.path(),
+                &[
+                    "live000000.ts",
+                    "live000001.ts",
+                    "live000002.ts",
+                    "live000003.ts",
+                ],
+            )
+            .await;
+            pm.update().await.unwrap();
+            assert!(pm.ready);
+
+            pm.last_activity =
+                Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT + Duration::from_secs(1));
+
+            let heartbeat = folder.path().join(HEARTBEAT_FILE_NAME);
+            let file = std::fs::File::create(&heartbeat).unwrap();
+            file.set_modified(skewed).unwrap();
+
+            // seeing a new mtime resets idle even when skewed hours ahead or behind
+            pm.update().await.unwrap();
+            assert!(!pm.timeout);
+
+            // unchanged mtime still times out once idle_timeout elapses
+            pm.last_activity =
+                Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT + Duration::from_secs(1));
+            pm.update().await.unwrap();
+            assert!(pm.timeout);
+
+            // a subsequent mtime change clears idle again
+            file.set_modified(skewed + Duration::from_secs(4)).unwrap();
+            pm.update().await.unwrap();
+            assert!(!pm.timeout);
+        }
     }
 
     #[tokio::test]
@@ -689,7 +740,7 @@ mod tests {
         pm.update().await.unwrap();
         assert!(pm.ready);
 
-        pm.ready_at = Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT * 10);
+        pm.last_activity = Instant::now().checked_sub(HEARTBEAT_FILE_TIMEOUT * 10);
         pm.update().await.unwrap();
         assert!(!pm.timeout);
     }
