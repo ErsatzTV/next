@@ -109,6 +109,11 @@ pub trait HwAccel {
         true
     }
 
+    /// Like `accepts_upload_format`, for frames that go straight to the encoder with no accel filter
+    fn accepts_encoder_upload_format(&self, pixel_format: &PixelFormat) -> bool {
+        self.accepts_upload_format(pixel_format)
+    }
+
     /// Returns true if the format filter of the accel (scale_vaapi, vpp_qsv, etc.) can
     /// change frames on the accel surface from pixel format `from` to pixel format `to`.
     fn can_convert_pixel_format(

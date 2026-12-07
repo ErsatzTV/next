@@ -141,6 +141,18 @@ impl AmfCapabilities {
         self.supported_encoders.get(format)
     }
 
+    /// Includes the `trial_init` results and the 10-bit runtime floor
+    pub fn encoder_supports_format(&self, pixel_format: &PixelFormat) -> bool {
+        let bit_depth = match pixel_format {
+            PixelFormat::Nv12 => 8,
+            PixelFormat::P010 => 10,
+            _ => return false,
+        };
+        self.supported_encoders
+            .keys()
+            .any(|format| self.can_encode(format, bit_depth))
+    }
+
     /// vpp_amf both consumes and produces the format, so it must appear on both sides.
     /// Software formats map to the surface they become after hwupload, as in the QSV
     /// capabilities.
@@ -294,6 +306,25 @@ mod tests {
         assert!(caps.b_frames(&VideoFormat::Hevc));
         assert!(!caps.b_frames(&VideoFormat::H264));
         assert!(!caps.b_frames(&VideoFormat::Vp9));
+    }
+
+    #[test]
+    fn encoder_supports_format_follows_probed_encoders_and_runtime() {
+        let caps = caps(&[], &[]);
+        assert!(caps.encoder_supports_format(&PixelFormat::Nv12));
+        assert!(caps.encoder_supports_format(&PixelFormat::P010));
+        assert!(!caps.encoder_supports_format(&PixelFormat::Yuv420p));
+        assert!(!caps.encoder_supports_format(&PixelFormat::Yuv420p10le));
+        assert!(!caps.encoder_supports_format(&PixelFormat::Bgra));
+
+        let old_runtime = caps_with_runtime(Some((1, 4, 31, 0)), &[], &[]);
+        assert!(old_runtime.encoder_supports_format(&PixelFormat::Nv12));
+        assert!(!old_runtime.encoder_supports_format(&PixelFormat::P010));
+
+        let mut eight_bit_only = caps;
+        eight_bit_only.supported_encoders.remove(&VideoFormat::Hevc);
+        assert!(eight_bit_only.encoder_supports_format(&PixelFormat::Nv12));
+        assert!(!eight_bit_only.encoder_supports_format(&PixelFormat::P010));
     }
 
     #[test]
