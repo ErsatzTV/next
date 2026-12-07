@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
+- AMF: fix too-bright output from 10-bit sources with ffmpeg 9 and newer AMD drivers
 - CUDA: fix wrong color range on overlays with ffmpeg 9
 - VAAPI: fix HDR tonemapping failing on PQ content without mastering display metadata
 - Fix HDR10 metadata leaking into tonemapped SDR output

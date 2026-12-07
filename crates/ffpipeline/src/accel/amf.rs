@@ -269,23 +269,26 @@ impl VppAmf {
         }
     }
 
-    /// With no output color, the converter washes out 10-bit output (runtime 1.5.3). 8-bit is
-    /// not affected, so set it only for 10-bit.
+    /// Runtime 1.5.3 washes out 10-bit output with no output color. FFmpeg 9 passes the frame
+    /// color to the converter, and then 8-bit output is too bright as well.
     pub(crate) fn format(
         format: PixelFormat,
         state: &FrameState,
         ffmpeg_info: &FfmpegInfo,
     ) -> VppAmf {
-        let color = (format.bit_depth() > 8).then(|| {
+        let out_options = out_color_options(ffmpeg_info);
+        let color = if format.bit_depth() > 8 {
             let fallback = match state.hdr_format {
                 HdrFormat::None => FrameColor::bt709(),
                 HdrFormat::Hlg => FrameColor::hlg(),
                 HdrFormat::Pq | HdrFormat::Hdr10 | HdrFormat::Dv5 => FrameColor::hdr10(),
             };
-            state
-                .color
-                .to_vpp_amf(fallback, out_color_options(ffmpeg_info))
-        });
+            Some(state.color.to_vpp_amf(fallback, out_options))
+        } else if out_options {
+            state.color.to_vpp_amf_out_tags()
+        } else {
+            None
+        };
         VppAmf {
             format: Some(format),
             color,
@@ -914,6 +917,39 @@ mod tests {
             Some(
                 "vpp_amf=w=1920:h=1080:format=nv12:color_profile=bt709:out_primaries=bt709:out_trc=bt709,setsar=1"
             )
+        );
+    }
+
+    #[test]
+    fn ffmpeg_9_keeps_source_tags_on_8bit_output() {
+        let bt2020_sdr = FrameState {
+            color: FrameColor::from(&ProbeResultColorParams {
+                color_primaries: Some("bt2020".into()),
+                color_transfer: Some("bt2020-10".into()),
+                color_space: Some("bt2020nc".into()),
+                ..Default::default()
+            }),
+            hdr_format: HdrFormat::None,
+            ..hdr_amf_state()
+        };
+        assert_eq!(
+            VppAmf::format(PixelFormat::Nv12, &bt2020_sdr, &make_ffmpeg_9_info())
+                .as_arg()
+                .as_deref(),
+            Some("vpp_amf=format=nv12:out_primaries=bt2020:out_trc=bt2020-10")
+        );
+        assert_eq!(
+            VppAmf::format(PixelFormat::Nv12, &sdr_amf_state(), &make_ffmpeg_9_info())
+                .as_arg()
+                .as_deref(),
+            Some("vpp_amf=format=nv12")
+        );
+        // FFmpeg 8 does not pass the frame color to the converter
+        assert_eq!(
+            VppAmf::format(PixelFormat::Nv12, &bt2020_sdr, &make_ffmpeg_info())
+                .as_arg()
+                .as_deref(),
+            Some("vpp_amf=format=nv12")
         );
     }
 }

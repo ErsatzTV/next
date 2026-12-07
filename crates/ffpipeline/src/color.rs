@@ -166,6 +166,23 @@ impl FrameColor {
         )
     }
 
+    /// No fallback: an untagged source must not get a conversion. No `color_profile`: it
+    /// forces studio range unless `out_color_range` is set.
+    pub(crate) fn to_vpp_amf_out_tags(self) -> Option<String> {
+        let named = |tag: ColorTag, map: fn(&str) -> Option<&'static str>| match tag {
+            ColorTag::Named(name) => map(name),
+            _ => None,
+        };
+        let options: Vec<String> = [
+            named(self.primaries, vpp_amf_primaries).map(|p| format!("out_primaries={p}")),
+            named(self.transfer, vpp_amf_trc).map(|t| format!("out_trc={t}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!options.is_empty()).then(|| options.join(":"))
+    }
+
     pub(crate) fn is_bt2020(&self) -> bool {
         matches!(self.matrix, ColorTag::Named("bt2020nc" | "bt2020c"))
     }
@@ -341,6 +358,22 @@ mod tests {
             .replace(":primaries=", ":out_primaries=")
             .replace(":trc=", ":out_trc=");
         assert_eq!(color.to_vpp_amf(fallback, true), renamed);
+    }
+
+    #[rstest]
+    #[case::bt2020_sdr(
+        frame_color(Some("bt2020"), Some("bt2020-10"), Some("bt2020nc")),
+        Some("out_primaries=bt2020:out_trc=bt2020-10")
+    )]
+    #[case::bt601_renamed_trc(
+        frame_color(Some("smpte170m"), Some("bt470bg"), Some("smpte170m")),
+        Some("out_primaries=smpte170m:out_trc=gamma28")
+    )]
+    #[case::transfer_only(frame_color(None, Some("bt709"), None), Some("out_trc=bt709"))]
+    #[case::untagged(frame_color(None, None, Some("bt709")), None)]
+    #[case::not_in_vpp_amf(frame_color(Some("ebu3213"), Some("vlog"), None), None)]
+    fn to_vpp_amf_out_tags(#[case] color: FrameColor, #[case] expected: Option<&str>) {
+        assert_eq!(color.to_vpp_amf_out_tags().as_deref(), expected);
     }
 
     #[test]
