@@ -341,6 +341,7 @@ impl FilterChain {
                 *encoder_surface
             );
 
+            let (from_surface, from_format) = (current_state.surface, current_state.pixel_format);
             if !Self::transfer_surface(
                 ffmpeg_info,
                 accel,
@@ -350,7 +351,13 @@ impl FilterChain {
                 encoder_pixel_format,
                 &mut surfaces,
             ) {
-                log::error!("failed to transfer surface to encoder");
+                log::error!(
+                    "failed to transfer {} {:?} to encoder surface {} {:?}",
+                    from_surface,
+                    from_format,
+                    encoder_surface,
+                    encoder_pixel_format
+                );
             }
         }
 
