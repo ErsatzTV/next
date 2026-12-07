@@ -106,6 +106,11 @@ impl log::Log for CaptureLogger {
     }
 
     fn log(&self, record: &log::Record) {
+        // ffpipeline logs some planning failures and carries on, and the output can still pass
+        // every check, so fail the test here instead
+        if record.level() == log::Level::Error && record.target().starts_with("ffpipeline") {
+            panic!("[{}] {}", record.target(), record.args());
+        }
         if !self.0.matches(record) {
             return;
         }
@@ -127,7 +132,7 @@ pub async fn test_env() -> Option<&'static TestEnv> {
                 env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
                     .is_test(true)
                     .build();
-            let max_level = logger.filter();
+            let max_level = logger.filter().max(log::LevelFilter::Error);
             if log::set_boxed_logger(Box::new(CaptureLogger(logger))).is_ok() {
                 log::set_max_level(max_level);
             }
