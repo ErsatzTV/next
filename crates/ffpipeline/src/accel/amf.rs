@@ -235,17 +235,25 @@ impl HwAccel for Amf {
         })
     }
 
+    /// Uploads feed vpp_amf, which can crash on formats the converter doesn't list
     fn accepts_upload_format(&self, pixel_format: &PixelFormat) -> bool {
         self.capabilities.vpp_supports_format(pixel_format)
+    }
+
+    /// Encoders take formats the converter doesn't list
+    fn accepts_encoder_upload_format(&self, pixel_format: &PixelFormat) -> bool {
+        self.capabilities.encoder_supports_format(pixel_format)
     }
 
     fn can_convert_pixel_format(
         &self,
         _ffmpeg_info: &FfmpegInfo,
-        _from: &PixelFormat,
+        from: &PixelFormat,
         to: &PixelFormat,
     ) -> bool {
-        !to.has_alpha() && self.capabilities.vpp_supports_format(to)
+        self.capabilities.vpp_accepts_input(from)
+            && !to.has_alpha()
+            && self.capabilities.vpp_supports_format(to)
     }
 }
 
@@ -400,7 +408,10 @@ mod tests {
     use super::*;
     use crate::capabilities::amf::{AmfAdapter, AmfDevice, AmfEncoderCapability, AmfSurfaceFormat};
     use crate::color::FrameColor;
+    use crate::filter_chain::{EncoderTarget, FilterChain};
     use crate::frame_rate::FrameRate;
+    use crate::hw_accel::HardwareAccel;
+    use crate::output_settings::ScalingMode;
     use crate::probe::{CodecType, ProbeResultColorParams, ProbeResultVideoStream};
 
     fn make_ffmpeg_info() -> FfmpegInfo {
@@ -677,6 +688,150 @@ mod tests {
         assert!(!amf.accepts_upload_format(&PixelFormat::P010));
     }
 
+    fn make_amf_with_10bit_encode() -> Amf {
+        let mut amf = make_amf();
+        amf.capabilities
+            .supported_encoders
+            .get_mut(&VideoFormat::Hevc)
+            .unwrap()
+            .bit_depths
+            .push(10);
+        amf
+    }
+
+    #[test]
+    fn encoder_upload_follows_encoder_capabilities() {
+        let eight_bit_only = make_amf();
+        assert!(eight_bit_only.accepts_encoder_upload_format(&PixelFormat::Nv12));
+        assert!(!eight_bit_only.accepts_encoder_upload_format(&PixelFormat::P010));
+        assert!(!eight_bit_only.accepts_encoder_upload_format(&PixelFormat::Yuv420p));
+        assert!(!eight_bit_only.accepts_encoder_upload_format(&PixelFormat::Bgra));
+
+        let ten_bit = make_amf_with_10bit_encode();
+        assert!(ten_bit.accepts_encoder_upload_format(&PixelFormat::Nv12));
+        assert!(ten_bit.accepts_encoder_upload_format(&PixelFormat::P010));
+        assert!(!ten_bit.accepts_encoder_upload_format(&PixelFormat::Yuv420p10le));
+    }
+
+    fn resolve_amf_chain(
+        amf: Amf,
+        initial_state: FrameState,
+        encoder_pixel_format: PixelFormat,
+        filters: Vec<VideoFilter>,
+    ) -> Vec<String> {
+        let ffmpeg_info = make_ffmpeg_info();
+        let mut chain = FilterChain::new(filters.into_iter().map(PipelineFilter::Video).collect());
+        chain.evaluate(&initial_state, &ffmpeg_info);
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(HardwareAccel::Amf(amf)),
+            &VideoFilterOptions::default(),
+            &initial_state,
+            &EncoderTarget {
+                surface: FrameSurface::Amf,
+                pixel_format: Some(encoder_pixel_format),
+                also_accepts: Vec::new(),
+            },
+        );
+        chain
+            .filters
+            .iter()
+            .filter_map(|f| match f {
+                PipelineFilter::Video(v) => v.as_arg(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ten_bit_software_frames_upload_as_p010_for_encoder() {
+        let initial_state = FrameState {
+            surface: FrameSurface::System,
+            pixel_format: PixelFormat::Yuv420p10le,
+            hdr_format: HdrFormat::None,
+            ..hdr_amf_state()
+        };
+        assert_eq!(
+            resolve_amf_chain(
+                make_amf_with_10bit_encode(),
+                initial_state,
+                PixelFormat::P010,
+                Vec::new(),
+            ),
+            vec!["format=p010", "hwupload"]
+        );
+    }
+
+    #[test]
+    fn ten_bit_scale_stays_in_software_when_converter_lacks_p010() {
+        let initial_state = FrameState {
+            surface: FrameSurface::System,
+            pixel_format: PixelFormat::Yuv420p10le,
+            hdr_format: HdrFormat::None,
+            ..hdr_amf_state()
+        };
+        let scale = ScaleFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            input_is_anamorphic: false,
+            flags: None,
+        };
+        let args = resolve_amf_chain(
+            make_amf_with_10bit_encode(),
+            initial_state,
+            PixelFormat::P010,
+            vec![scale.into()],
+        );
+        assert!(args.iter().all(|a| !a.contains("vpp_amf")), "{args:?}");
+        assert!(args.iter().any(|a| a.starts_with("scale=")), "{args:?}");
+        assert_eq!(
+            args.last_chunk::<2>(),
+            Some(&[String::from("format=p010"), String::from("hwupload")]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn eight_bit_amf_frames_convert_to_p010_in_software_and_reupload_for_encoder() {
+        let initial_state = FrameState {
+            surface: FrameSurface::Amf,
+            pixel_format: PixelFormat::Nv12,
+            hdr_format: HdrFormat::None,
+            ..hdr_amf_state()
+        };
+        assert_eq!(
+            resolve_amf_chain(
+                make_amf_with_10bit_encode(),
+                initial_state,
+                PixelFormat::P010,
+                Vec::new(),
+            ),
+            vec!["hwdownload,format=nv12", "format=p010", "hwupload"]
+        );
+    }
+
+    #[test]
+    fn ten_bit_p010_system_frames_convert_to_nv12_in_software_for_8bit_encoder() {
+        let initial_state = FrameState {
+            surface: FrameSurface::System,
+            pixel_format: PixelFormat::P010,
+            hdr_format: HdrFormat::None,
+            ..hdr_amf_state()
+        };
+        assert_eq!(
+            resolve_amf_chain(
+                make_amf_with_10bit_encode(),
+                initial_state,
+                PixelFormat::Nv12,
+                Vec::new(),
+            ),
+            vec!["format=nv12", "hwupload"]
+        );
+    }
+
     #[test]
     fn format_conversion_follows_converter_formats() {
         let amf = make_amf();
@@ -703,12 +858,22 @@ mod tests {
             &PixelFormat::Nv12,
             &PixelFormat::Yuv420p10le
         ));
+        assert!(!amf.can_convert_pixel_format(
+            &ffmpeg_info,
+            &PixelFormat::P010,
+            &PixelFormat::Nv12
+        ));
 
         let with_p010 = make_amf_with_vpp(&[AMF_SURFACE_NV12, AMF_SURFACE_P010]);
         assert!(with_p010.can_convert_pixel_format(
             &ffmpeg_info,
             &PixelFormat::Nv12,
             &PixelFormat::P010
+        ));
+        assert!(with_p010.can_convert_pixel_format(
+            &ffmpeg_info,
+            &PixelFormat::P010,
+            &PixelFormat::Nv12
         ));
         assert!(!with_p010.can_convert_pixel_format(
             &ffmpeg_info,

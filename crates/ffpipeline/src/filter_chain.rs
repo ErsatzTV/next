@@ -20,6 +20,31 @@ pub(crate) struct EncoderTarget {
     pub(crate) also_accepts: Vec<PixelFormat>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadFor {
+    Filters,
+    Encoder,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadTarget {
+    pixel_format: Option<PixelFormat>,
+    upload_for: UploadFor,
+}
+
+impl UploadTarget {
+    fn new(pixel_format: Option<PixelFormat>, upload_for: UploadFor) -> Self {
+        Self {
+            pixel_format,
+            upload_for,
+        }
+    }
+
+    fn filters(pixel_format: Option<PixelFormat>) -> Self {
+        Self::new(pixel_format, UploadFor::Filters)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PipelineFilter {
     Audio(AudioFilter),
@@ -130,6 +155,25 @@ impl FilterChain {
         initial_state: &FrameState,
         encoder: &EncoderTarget,
     ) {
+        self.resolve_for(
+            ffmpeg_info,
+            accel,
+            filter_options,
+            initial_state,
+            encoder,
+            UploadFor::Encoder,
+        );
+    }
+
+    fn resolve_for(
+        &mut self,
+        ffmpeg_info: &FfmpegInfo,
+        accel: &Option<HardwareAccel>,
+        filter_options: &VideoFilterOptions,
+        initial_state: &FrameState,
+        encoder: &EncoderTarget,
+        target_upload: UploadFor,
+    ) {
         let encoder_surface = &encoder.surface;
         let encoder_pixel_format = &encoder.pixel_format;
         let mut resolved = Vec::new();
@@ -210,7 +254,7 @@ impl FilterChain {
                             &mut resolved,
                             &mut current_state,
                             mapped_from,
-                            encoder_pixel_format,
+                            UploadTarget::filters(*encoder_pixel_format),
                             &mut surfaces,
                         );
                     }
@@ -223,7 +267,7 @@ impl FilterChain {
                             &mut resolved,
                             &mut current_state,
                             required,
-                            encoder_pixel_format,
+                            UploadTarget::filters(*encoder_pixel_format),
                             &mut surfaces,
                         )
                     {
@@ -258,7 +302,7 @@ impl FilterChain {
                             &mut resolved,
                             &mut current_state,
                             main_req.surface,
-                            encoder_pixel_format,
+                            UploadTarget::filters(*encoder_pixel_format),
                             &mut surfaces,
                         );
                     }
@@ -274,6 +318,7 @@ impl FilterChain {
                             &mut current_state,
                             &main_req.pixel_format,
                             accel,
+                            UploadFor::Filters,
                             &mut surfaces,
                         );
                     }
@@ -296,7 +341,7 @@ impl FilterChain {
                         accel
                     };
 
-                    sec.resolve(
+                    sec.resolve_for(
                         ffmpeg_info,
                         sec_accel,
                         filter_options,
@@ -306,6 +351,7 @@ impl FilterChain {
                             pixel_format: Some(sec_req.pixel_format),
                             also_accepts: Vec::new(),
                         },
+                        UploadFor::Filters,
                     );
                     best.secondary = sec
                         .filters
@@ -348,7 +394,7 @@ impl FilterChain {
                 &mut resolved,
                 &mut current_state,
                 *encoder_surface,
-                encoder_pixel_format,
+                UploadTarget::new(*encoder_pixel_format, target_upload),
                 &mut surfaces,
             ) {
                 log::error!(
@@ -371,6 +417,7 @@ impl FilterChain {
                 &mut current_state,
                 pixel_format,
                 accel,
+                target_upload,
                 &mut surfaces,
             );
         }
@@ -509,7 +556,7 @@ impl FilterChain {
         resolved: &mut Vec<PipelineFilter>,
         current_state: &mut FrameState,
         required: FrameSurface,
-        encoder_pixel_format: &Option<PixelFormat>,
+        upload: UploadTarget,
         surfaces: &mut SurfaceSet,
     ) -> bool {
         log::trace!(
@@ -545,25 +592,31 @@ impl FilterChain {
         // first check if the current pixel formats are compatiable, otherwise
         // we will need explicit converesion
         if current_state.surface == FrameSurface::System {
-            let accepts_upload =
-                |pf: &PixelFormat| accel.as_ref().is_none_or(|a| a.accepts_upload_format(pf));
+            let accepts_upload = |pf: &PixelFormat| {
+                accel.as_ref().is_none_or(|a| match upload.upload_for {
+                    UploadFor::Filters => a.accepts_upload_format(pf),
+                    UploadFor::Encoder => a.accepts_encoder_upload_format(pf),
+                })
+            };
 
             // with no format filter (videotoolbox) the encoder converts; do it here instead so
-            // we don't upload a 10-bit frame for an 8-bit encode
+            // we don't upload a 10-bit frame for an 8-bit encode. converting after upload also
+            // needs the accel filters to accept the uploaded format
             let hw_can_convert = |pf: &PixelFormat| {
                 accel.as_ref().is_none_or(|a| {
-                    a.can_convert_pixel_format(ffmpeg_info, &current_state.pixel_format, pf)
+                    a.accepts_upload_format(&current_state.pixel_format)
+                        && a.can_convert_pixel_format(ffmpeg_info, &current_state.pixel_format, pf)
                         && a.format_filter(ffmpeg_info, pf, current_state).is_some()
                 })
             };
 
-            let needs_format_change = encoder_pixel_format
-                .as_ref()
-                .is_some_and(|pf| *pf != current_state.pixel_format);
+            let needs_format_change = upload
+                .pixel_format
+                .is_some_and(|pf| pf != current_state.pixel_format);
 
             let convert_in_sw = !accepts_upload(&current_state.pixel_format)
                 || (needs_format_change
-                    && !encoder_pixel_format.as_ref().is_some_and(hw_can_convert));
+                    && !upload.pixel_format.as_ref().is_some_and(hw_can_convert));
 
             if convert_in_sw {
                 let canonical = match (
@@ -575,9 +628,8 @@ impl FilterChain {
                     _ => PixelFormat::Nv12,
                 };
 
-                let target = encoder_pixel_format
-                    .as_ref()
-                    .copied()
+                let target = upload
+                    .pixel_format
                     .filter(|pf| accepts_upload(pf))
                     .or_else(|| accepts_upload(&canonical).then_some(canonical))
                     .ok_or(());
@@ -595,14 +647,14 @@ impl FilterChain {
             let upload_surface = accel
                 .as_ref()
                 .map_or(required, |a| a.upload_surface(&required));
-            let upload: VideoFilter = HwUploadFilter {
+            let upload_filter: VideoFilter = HwUploadFilter {
                 target_surface: upload_surface,
                 source_format: current_state.pixel_format,
             }
             .into();
-            upload.apply_to(current_state);
+            upload_filter.apply_to(current_state);
             surfaces.insert(current_state.surface);
-            resolved.push(PipelineFilter::Video(upload));
+            resolved.push(PipelineFilter::Video(upload_filter));
             if current_state.surface == required {
                 return true;
             }
@@ -629,6 +681,7 @@ impl FilterChain {
         current_state: &mut FrameState,
         pixel_format: &PixelFormat,
         accel: &Option<HardwareAccel>,
+        upload_for: UploadFor,
         surfaces: &mut SurfaceSet,
     ) {
         log::debug!(
@@ -669,7 +722,7 @@ impl FilterChain {
                     resolved,
                     current_state,
                     FrameSurface::System,
-                    &Some(*pixel_format),
+                    UploadTarget::filters(None),
                     surfaces,
                 );
                 let format: VideoFilter = FormatFilter {
@@ -678,15 +731,21 @@ impl FilterChain {
                 .into();
                 format.apply_to(current_state);
                 resolved.push(PipelineFilter::Video(format));
-                Self::transfer_surface(
+                if !Self::transfer_surface(
                     ffmpeg_info,
                     accel,
                     resolved,
                     current_state,
                     original_surface,
-                    &Some(*pixel_format),
+                    UploadTarget::new(Some(*pixel_format), upload_for),
                     surfaces,
-                );
+                ) {
+                    log::error!(
+                        "failed to re-upload {:?} to {} after software format conversion",
+                        pixel_format,
+                        original_surface
+                    );
+                }
             }
             _ => {}
         }
