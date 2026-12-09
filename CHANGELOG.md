@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Added
+- NVIDIA: use hardware-accelerated overlay with 8-bit and 10-bit content
+  - This also removes an extra format conversion from most overlay pipelines
+
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
 - AMF: fix too-bright output from 10-bit sources with ffmpeg 9 and newer AMD drivers

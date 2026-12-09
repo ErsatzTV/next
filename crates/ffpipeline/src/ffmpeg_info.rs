@@ -29,6 +29,7 @@ static KNOWN_FILTERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 /// Filter presence alone cannot detect patched builds or renamed options.
 static OPTION_PROBED_FILTERS: &[KnownVideoFilter] = &[
     KnownVideoFilter::LibPlacebo,
+    KnownVideoFilter::OverlayCuda,
     KnownVideoFilter::VppAmf,
     KnownVideoFilter::VppQsv,
 ];
@@ -200,6 +201,11 @@ impl FfmpegInfo {
     /// libplacebo < 5.278 can't import ffmpeg's Vulkan device; shader_cache needs 6.351+
     pub fn libplacebo_imports_vulkan(&self) -> bool {
         self.has_video_filter_option(&KnownVideoFilter::LibPlacebo, "shader_cache")
+    }
+
+    /// Patched overlay_cuda (jf 0031) accepts yuva420p on nv12/p010 mains and exposes alpha_format.
+    pub fn overlay_cuda_supports_nv12_and_p010(&self) -> bool {
+        self.has_video_filter_option(&KnownVideoFilter::OverlayCuda, "alpha_format")
     }
 
     /// Returns the "best" known filter from the inputted set. "Best" in this case is defined

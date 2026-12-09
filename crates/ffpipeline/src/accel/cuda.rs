@@ -145,12 +145,30 @@ impl HwAccel for Cuda {
         _filter_options: &VideoFilterOptions,
     ) -> OverlayFilter {
         match overlay_filter.kind {
-            // overlay_cuda only supports 8-bit content
             OverlayKind::Software(_)
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda)
-                    && current_state.pixel_format.bit_depth() == 8 =>
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda) =>
             {
-                overlay_filter.with_kind(OverlayKind::Cuda(CudaOverlay))
+                let main_pixel_format = if ffmpeg_info.overlay_cuda_supports_nv12_and_p010() {
+                    match current_state.pixel_format {
+                        PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::P010 => {
+                            Some(current_state.pixel_format)
+                        }
+                        pf if pf.bit_depth() == 8 => Some(PixelFormat::Nv12),
+                        pf if pf.bit_depth() == 10 => Some(PixelFormat::P010),
+                        _ => None,
+                    }
+                } else if current_state.pixel_format.bit_depth() == 8 {
+                    // upstream overlay_cuda only accepts yuva420p on a yuv420p main
+                    Some(PixelFormat::Yuv420p)
+                } else {
+                    None
+                };
+
+                match main_pixel_format {
+                    Some(main_pixel_format) => overlay_filter
+                        .with_kind(OverlayKind::Cuda(CudaOverlay { main_pixel_format })),
+                    None => overlay_filter.clone(),
+                }
             }
             _ => overlay_filter.clone(),
         }
@@ -550,18 +568,20 @@ impl VideoFilterOp for DeinterlaceCuda {
 }
 
 #[derive(Debug, Clone)]
-pub struct CudaOverlay;
+pub struct CudaOverlay {
+    pub(crate) main_pixel_format: PixelFormat,
+}
 
 impl OverlayKindOp for CudaOverlay {
     // overlay_cuda outputs the main input format
     fn apply_to(&self, state: &mut FrameState) {
-        state.pixel_format = PixelFormat::Yuv420p;
+        state.pixel_format = self.main_pixel_format;
         state.surface = FrameSurface::Cuda;
     }
 
     fn main_input_state(&self, current_state: &FrameState) -> FrameState {
         FrameState {
-            pixel_format: PixelFormat::Yuv420p,
+            pixel_format: self.main_pixel_format,
             surface: FrameSurface::Cuda,
             ..current_state.clone()
         }
@@ -714,5 +734,125 @@ mod tests {
         let cuda = cuda(4);
         assert!(gop_options(&cuda, EncodeFormat::H264, 6).is_empty());
         assert!(gop_options(&cuda, EncodeFormat::H264, 48).is_empty());
+    }
+
+    fn overlay_ffmpeg_info(options: &[&str]) -> FfmpegInfo {
+        let overlay = KnownVideoFilter::OverlayCuda.to_string();
+        FfmpegInfo {
+            video_filters: std::collections::HashSet::from([overlay.clone()]),
+            video_filter_options: HashMap::from([(
+                overlay,
+                options.iter().map(|o| (*o).to_owned()).collect(),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    fn frame_state(surface: FrameSurface, pixel_format: PixelFormat) -> FrameState {
+        FrameState {
+            size: FrameSize {
+                width: 1920,
+                height: 1080,
+            },
+            is_anamorphic: false,
+            is_interlaced: false,
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            surface,
+            pixel_format,
+            color: Default::default(),
+            hdr_format: HdrFormat::None,
+            rotation: None,
+            decoder_frames: false,
+            sar_written: false,
+        }
+    }
+
+    fn test_overlay() -> OverlayFilter {
+        OverlayFilter {
+            kind: crate::overlay_filter::SoftwareOverlay::default().into(),
+            secondary: Vec::new(),
+            secondary_initial_state: frame_state(FrameSurface::System, PixelFormat::Rgba),
+            secondary_source: crate::overlay_filter::OverlaySource::Graphics(0),
+            location: None,
+        }
+    }
+
+    fn test_state(pixel_format: PixelFormat) -> FrameState {
+        frame_state(FrameSurface::Cuda, pixel_format)
+    }
+
+    #[test]
+    fn unpatched_overlay_cuda_forces_yuv420p_and_rejects_10bit() {
+        let cuda = cuda(4);
+        let info = overlay_ffmpeg_info(&[]);
+        let opts = VideoFilterOptions::default();
+
+        let nv12 = cuda.best_overlay(
+            &test_overlay(),
+            &info,
+            &test_state(PixelFormat::Nv12),
+            &opts,
+        );
+        assert!(matches!(
+            nv12.kind,
+            OverlayKind::Cuda(CudaOverlay {
+                main_pixel_format: PixelFormat::Yuv420p
+            })
+        ));
+
+        let p010 = cuda.best_overlay(
+            &test_overlay(),
+            &info,
+            &test_state(PixelFormat::P010),
+            &opts,
+        );
+        assert!(matches!(p010.kind, OverlayKind::Software(_)));
+    }
+
+    #[test]
+    fn patched_overlay_cuda_keeps_nv12_and_p010() {
+        let cuda = cuda(4);
+        let info = overlay_ffmpeg_info(&["alpha_format"]);
+        let opts = VideoFilterOptions::default();
+
+        let nv12 = cuda.best_overlay(
+            &test_overlay(),
+            &info,
+            &test_state(PixelFormat::Nv12),
+            &opts,
+        );
+        assert!(matches!(
+            nv12.kind,
+            OverlayKind::Cuda(CudaOverlay {
+                main_pixel_format: PixelFormat::Nv12
+            })
+        ));
+
+        let p010 = cuda.best_overlay(
+            &test_overlay(),
+            &info,
+            &test_state(PixelFormat::P010),
+            &opts,
+        );
+        assert!(matches!(
+            p010.kind,
+            OverlayKind::Cuda(CudaOverlay {
+                main_pixel_format: PixelFormat::P010
+            })
+        ));
+
+        let yuv420p10 = cuda.best_overlay(
+            &test_overlay(),
+            &info,
+            &test_state(PixelFormat::Yuv420p10le),
+            &opts,
+        );
+        assert!(matches!(
+            yuv420p10.kind,
+            OverlayKind::Cuda(CudaOverlay {
+                main_pixel_format: PixelFormat::P010
+            })
+        ));
     }
 }
