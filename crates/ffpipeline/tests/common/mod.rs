@@ -149,7 +149,9 @@ pub async fn test_env() -> Option<&'static TestEnv> {
                 .unwrap_or_default();
 
             let (ffmpeg, ffprobe) = find_binaries().expect("ffmpeg/ffprobe not found");
-            let ffmpeg_info = load_ffmpeg_info(&ffmpeg, &disabled_filters).await;
+            let ffmpeg_info = FfmpegInfo::load_all_filter_options(&ffmpeg, &disabled_filters, &[])
+                .await
+                .expect("failed to load ffmpeg info");
             Some(TestEnv {
                 ffmpeg,
                 ffprobe,
@@ -268,7 +270,8 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     } else {
         let mut all_disabled = test_env.disabled_filters.clone();
         all_disabled.extend(disabled_filters.iter().map(|f| f.to_string()));
-        Cow::Owned(load_ffmpeg_info(&test_env.ffmpeg, &all_disabled).await)
+        let accel = output.accel.as_ref().and_then(|a| a.known_accel());
+        Cow::Owned(load_ffmpeg_info(&test_env.ffmpeg, &all_disabled, accel).await)
     };
 
     let mut pipeline = generate_pipeline(&ffmpeg_info, input, output).unwrap();
@@ -1260,8 +1263,12 @@ pub fn find_binaries() -> Option<(PathBuf, PathBuf)> {
     Some((find_ffmpeg()?, find_ffprobe()?))
 }
 
-pub async fn load_ffmpeg_info(ffmpeg: &Path, disabled_filters: &[String]) -> FfmpegInfo {
-    FfmpegInfo::load(ffmpeg, disabled_filters, &[])
+pub async fn load_ffmpeg_info(
+    ffmpeg: &Path,
+    disabled_filters: &[String],
+    accel: Option<&KnownHardwareAccel>,
+) -> FfmpegInfo {
+    FfmpegInfo::load(ffmpeg, disabled_filters, &[], accel)
         .await
         .expect("failed to load ffmpeg info")
 }

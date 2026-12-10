@@ -141,6 +141,7 @@ pub async fn probe(config: &ChannelConfig) -> Result<RuntimeCapability, ChannelE
             ffmpeg_path,
             &config.ffmpeg.disabled_filters,
             &config.ffmpeg.preferred_filters,
+            None,
         ),
     )
     .await

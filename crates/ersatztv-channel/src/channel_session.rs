@@ -273,10 +273,18 @@ impl ChannelSession {
         )
         .await;
 
+        let configured_accel = self
+            .channel_config
+            .normalization
+            .video
+            .accel
+            .as_ref()
+            .map(|a| a.known_accel());
         self.ffmpeg_info = FfmpegInfo::load(
             &self.ffmpeg_path,
             &self.channel_config.ffmpeg.disabled_filters,
             &self.channel_config.ffmpeg.preferred_filters,
+            configured_accel.as_ref(),
         )
         .await?;
 

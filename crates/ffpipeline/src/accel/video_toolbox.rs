@@ -29,27 +29,57 @@ impl HwAccel for VideoToolbox {
         &self,
         video_filter: &VideoFilter,
         ffmpeg_info: &FfmpegInfo,
-        _current_state: &FrameState,
+        current_state: &FrameState,
         _filter_options: &VideoFilterOptions,
     ) -> VideoFilter {
         match video_filter {
             VideoFilter::Scale(ScaleFilter { size, .. })
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::ScaleVt) =>
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::ScaleVt)
+                    && !current_state.pixel_format.has_alpha() =>
             {
-                ScaleVt { size: *size }.into()
+                ScaleVt {
+                    size: *size,
+                    format: None,
+                }
+                .into()
             }
             _ => video_filter.clone(),
         }
     }
 
+    fn format_filter(
+        &self,
+        ffmpeg_info: &FfmpegInfo,
+        pixel_format: &PixelFormat,
+        _state: &FrameState,
+    ) -> Option<VideoFilter> {
+        if ffmpeg_info.scale_vt_supports_format()
+            && matches!(pixel_format, PixelFormat::Nv12 | PixelFormat::P010)
+        {
+            Some(
+                ScaleVt {
+                    size: None,
+                    format: Some(*pixel_format),
+                }
+                .into(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn can_convert_pixel_format(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
-        _from: &PixelFormat,
+        ffmpeg_info: &FfmpegInfo,
+        from: &PixelFormat,
         to: &PixelFormat,
     ) -> bool {
-        // TODO: clean this up when we can model things more accurately
-        to.bit_depth() == 8
+        if ffmpeg_info.scale_vt_supports_format() {
+            !from.has_alpha() && matches!(to, PixelFormat::Nv12 | PixelFormat::P010)
+        } else {
+            // without patched scale_vt, the encoder handles 10->8 conversion
+            to.bit_depth() == 8
+        }
     }
 
     fn can_decode(&self, codec: &str, _profile: &str, pixel_format: &PixelFormat) -> bool {
@@ -147,9 +177,23 @@ impl HwAccel for VideoToolbox {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScaleVt {
     pub(crate) size: Option<FrameSize>,
+    pub(crate) format: Option<PixelFormat>,
+}
+
+impl ScaleVt {
+    pub(crate) fn fuse(&self, next: &ScaleVt) -> Option<ScaleVt> {
+        if self.size.is_some() && next.size.is_some() {
+            return None;
+        }
+        Some(ScaleVt {
+            size: self.size.or(next.size),
+            // later format conversion wins
+            format: next.format.or(self.format),
+        })
+    }
 }
 
 impl VideoFilterOp for ScaleVt {
@@ -158,10 +202,15 @@ impl VideoFilterOp for ScaleVt {
     }
 
     fn apply_to(&self, state: &mut FrameState) {
+        state.surface = FrameSurface::VideoToolbox;
+
         if let Some(size) = &self.size {
             state.size = *size;
-            state.surface = FrameSurface::VideoToolbox;
             state.set_square_pixels();
+        }
+
+        if let Some(format) = &self.format {
+            state.pixel_format = *format;
         }
     }
 
@@ -170,9 +219,23 @@ impl VideoFilterOp for ScaleVt {
     }
 
     fn as_arg(&self) -> Option<String> {
-        self.size
-            .as_ref()
-            .map(|size| format!("scale_vt={}:{},setsar=1", size.width, size.height))
+        let mut options = Vec::new();
+        if let Some(size) = &self.size {
+            options.push(format!("w={}:h={}", size.width, size.height));
+        }
+        if let Some(format) = &self.format {
+            options.push(format!("format={}", format.as_arg()));
+        }
+
+        if options.is_empty() {
+            None
+        } else {
+            let mut arg = format!("scale_vt={}", options.join(":"));
+            if self.size.is_some() {
+                arg.push_str(",setsar=1");
+            }
+            Some(arg)
+        }
     }
 }
 
@@ -227,5 +290,127 @@ mod tests {
         // field order can come from the container; hevc fields decode as progressive pictures
         let vt = video_toolbox();
         assert!(vt.can_decode_stream(&video_stream("hevc", "tt")));
+    }
+
+    fn vt_ffmpeg_info(with_format_option: bool) -> FfmpegInfo {
+        let name = KnownVideoFilter::ScaleVt.to_string();
+        let mut video_filter_options = std::collections::HashMap::new();
+        if with_format_option {
+            video_filter_options.insert(name.clone(), HashSet::from([String::from("format")]));
+        }
+        FfmpegInfo {
+            video_filters: HashSet::from([name]),
+            video_filter_options,
+            ..Default::default()
+        }
+    }
+
+    fn vt_frame_state(pixel_format: PixelFormat) -> FrameState {
+        FrameState {
+            size: FrameSize {
+                width: 1920,
+                height: 1080,
+            },
+            is_anamorphic: false,
+            is_interlaced: false,
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            surface: FrameSurface::VideoToolbox,
+            pixel_format,
+            color: Default::default(),
+            hdr_format: crate::pipeline::HdrFormat::None,
+            rotation: None,
+            decoder_frames: false,
+            sar_written: false,
+        }
+    }
+
+    #[test]
+    fn format_conversion_uses_scale_vt_when_format_option_present() {
+        let vt = video_toolbox();
+        let unpatched = vt_ffmpeg_info(false);
+        let patched = vt_ffmpeg_info(true);
+        let state = vt_frame_state(PixelFormat::Nv12);
+
+        assert!(!vt.can_convert_pixel_format(&unpatched, &PixelFormat::Nv12, &PixelFormat::P010));
+        assert!(vt.can_convert_pixel_format(&unpatched, &PixelFormat::P010, &PixelFormat::Nv12));
+        assert!(
+            vt.format_filter(&unpatched, &PixelFormat::P010, &state)
+                .is_none()
+        );
+
+        assert!(vt.can_convert_pixel_format(&patched, &PixelFormat::Nv12, &PixelFormat::P010));
+        assert!(vt.can_convert_pixel_format(&patched, &PixelFormat::P010, &PixelFormat::Nv12));
+        assert!(!vt.can_convert_pixel_format(&patched, &PixelFormat::Bgra, &PixelFormat::Nv12));
+        assert!(!vt.can_convert_pixel_format(&patched, &PixelFormat::Nv12, &PixelFormat::Yuv420p));
+
+        let filter = vt
+            .format_filter(&patched, &PixelFormat::P010, &state)
+            .unwrap();
+        assert_eq!(filter.as_arg().as_deref(), Some("scale_vt=format=p010"));
+    }
+
+    #[test]
+    fn scale_vt_fuses_size_and_format() {
+        let scale = ScaleVt {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            format: None,
+        };
+        let format = ScaleVt {
+            size: None,
+            format: Some(PixelFormat::P010),
+        };
+
+        let fused = scale.fuse(&format).unwrap();
+        assert_eq!(
+            fused.as_arg().as_deref(),
+            Some("scale_vt=w=1280:h=720:format=p010,setsar=1")
+        );
+        assert!(scale.fuse(&scale).is_none());
+    }
+
+    #[test]
+    fn scale_and_format_fuse_in_filter_chain() {
+        use crate::filter_chain::{EncoderTarget, FilterChain, PipelineFilter};
+        use crate::hw_accel::HardwareAccel;
+        use crate::output_settings::ScalingMode;
+
+        let ffmpeg_info = vt_ffmpeg_info(true);
+        let initial_state = vt_frame_state(PixelFormat::Nv12);
+        let scale = ScaleFilter {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            input_is_anamorphic: false,
+            flags: None,
+        };
+        let mut chain = FilterChain::new(vec![PipelineFilter::Video(scale.into())]);
+        chain.evaluate(&initial_state, &ffmpeg_info);
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(HardwareAccel::VideoToolbox(video_toolbox())),
+            &VideoFilterOptions::default(),
+            &initial_state,
+            &EncoderTarget {
+                surface: FrameSurface::VideoToolbox,
+                pixel_format: Some(PixelFormat::P010),
+                also_accepts: Vec::new(),
+            },
+        );
+        chain.optimize();
+        let args: Vec<String> = chain
+            .filters
+            .iter()
+            .filter_map(|f| match f {
+                PipelineFilter::Video(v) => v.as_arg(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, vec!["scale_vt=w=1280:h=720:format=p010,setsar=1"]);
     }
 }

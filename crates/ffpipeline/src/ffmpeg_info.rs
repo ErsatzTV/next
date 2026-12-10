@@ -30,9 +30,24 @@ static KNOWN_FILTERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 static OPTION_PROBED_FILTERS: &[KnownVideoFilter] = &[
     KnownVideoFilter::LibPlacebo,
     KnownVideoFilter::OverlayCuda,
+    KnownVideoFilter::ScaleVt,
     KnownVideoFilter::VppAmf,
     KnownVideoFilter::VppQsv,
 ];
+
+fn option_probed_filters_for(accel: Option<&KnownHardwareAccel>) -> &'static [KnownVideoFilter] {
+    match accel {
+        Some(KnownHardwareAccel::Amf) => &[KnownVideoFilter::VppAmf],
+        Some(KnownHardwareAccel::Cuda) => {
+            &[KnownVideoFilter::LibPlacebo, KnownVideoFilter::OverlayCuda]
+        }
+        Some(KnownHardwareAccel::Qsv) => &[KnownVideoFilter::VppQsv],
+        Some(KnownHardwareAccel::Vaapi) => &[KnownVideoFilter::LibPlacebo],
+        Some(KnownHardwareAccel::VideoToolbox) => &[KnownVideoFilter::ScaleVt],
+        Some(KnownHardwareAccel::Vulkan) => &[KnownVideoFilter::LibPlacebo],
+        Some(KnownHardwareAccel::Rkmpp | KnownHardwareAccel::Opencl) | None => &[],
+    }
+}
 
 #[derive(Display, EnumIter, IntoStaticStr, Debug, PartialEq)]
 pub enum KnownHardwareAccel {
@@ -141,6 +156,36 @@ impl FfmpegInfo {
         path: &Path,
         disabled_filters: &[String],
         preferred_filters: &[String],
+        accel: Option<&KnownHardwareAccel>,
+    ) -> Result<FfmpegInfo, FFPipelineError> {
+        Self::load_with_option_probes(
+            path,
+            disabled_filters,
+            preferred_filters,
+            option_probed_filters_for(accel),
+        )
+        .await
+    }
+
+    pub async fn load_all_filter_options(
+        path: &Path,
+        disabled_filters: &[String],
+        preferred_filters: &[String],
+    ) -> Result<FfmpegInfo, FFPipelineError> {
+        Self::load_with_option_probes(
+            path,
+            disabled_filters,
+            preferred_filters,
+            OPTION_PROBED_FILTERS,
+        )
+        .await
+    }
+
+    async fn load_with_option_probes(
+        path: &Path,
+        disabled_filters: &[String],
+        preferred_filters: &[String],
+        option_probed_filters: &[KnownVideoFilter],
     ) -> Result<FfmpegInfo, FFPipelineError> {
         let hwaccels = Self::load_hw_accels(path).await?;
         let decoders = Self::load_decoders(path).await?;
@@ -155,7 +200,7 @@ impl FfmpegInfo {
         }
 
         let mut video_filter_options: HashMap<String, HashSet<String>> = HashMap::new();
-        for filter in OPTION_PROBED_FILTERS {
+        for filter in option_probed_filters {
             let name = filter.to_string();
             if video_filters.contains(&name) {
                 let options = Self::load_video_filter_options(path, &name).await?;
@@ -206,6 +251,11 @@ impl FfmpegInfo {
     /// Patched overlay_cuda (jf 0031) accepts yuva420p on nv12/p010 mains and exposes alpha_format.
     pub fn overlay_cuda_supports_nv12_and_p010(&self) -> bool {
         self.has_video_filter_option(&KnownVideoFilter::OverlayCuda, "alpha_format")
+    }
+
+    /// Patched scale_vt (jf 0043) exposes a format option supporting nv12 and p010.
+    pub fn scale_vt_supports_format(&self) -> bool {
+        self.has_video_filter_option(&KnownVideoFilter::ScaleVt, "format")
     }
 
     /// Returns the "best" known filter from the inputted set. "Best" in this case is defined
@@ -535,6 +585,27 @@ vpp_qsv AVOptions:
         assert_eq!(
             result,
             r"/movies/Big Buck Bunny \[2008\]/Big Buck Bunny \[2008\].en.srt"
+        );
+    }
+
+    #[test]
+    fn option_probed_filters_are_scoped_to_accel() {
+        assert!(option_probed_filters_for(None).is_empty());
+        assert_eq!(
+            option_probed_filters_for(Some(&KnownHardwareAccel::Cuda)),
+            &[KnownVideoFilter::LibPlacebo, KnownVideoFilter::OverlayCuda]
+        );
+        assert_eq!(
+            option_probed_filters_for(Some(&KnownHardwareAccel::VideoToolbox)),
+            &[KnownVideoFilter::ScaleVt]
+        );
+        assert_eq!(
+            option_probed_filters_for(Some(&KnownHardwareAccel::Qsv)),
+            &[KnownVideoFilter::VppQsv]
+        );
+        assert_eq!(
+            option_probed_filters_for(Some(&KnownHardwareAccel::Amf)),
+            &[KnownVideoFilter::VppAmf]
         );
     }
 
