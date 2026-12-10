@@ -102,6 +102,7 @@ pub enum VideoFilter {
     // VideoToolbox hardware filters
     ScaleVt(accel::video_toolbox::ScaleVt),
     YadifVideoToolbox(accel::video_toolbox::YadifVideoToolbox),
+    TransposeVt(accel::video_toolbox::TransposeVt),
 }
 
 // --- Software filter structs ---
