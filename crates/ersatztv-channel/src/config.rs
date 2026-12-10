@@ -14,7 +14,7 @@ use crate::error::{ChannelError, IoContext};
 
 pub const SUPPORTED_SCHEMA: SchemaVersion = SchemaVersion {
     breaking: 1,
-    compatible: 7,
+    compatible: 8,
 };
 pub const SCHEMA: VersionedSchema =
     VersionedSchema::new("https://ersatztv.org/channel/version/", SUPPORTED_SCHEMA);
@@ -415,6 +415,8 @@ pub struct VideoFilterOptionsConfig {
     /// Options for the [`yadif_cuda`](https://ffmpeg.org/ffmpeg-filters.html#yadif_005fcuda)
     /// filter, used for CUDA deinterlacing.
     pub yadif_cuda: Option<YadifCudaOptions>,
+    /// Options for the `yadif_videotoolbox` filter, used for VideoToolbox deinterlacing.
+    pub yadif_videotoolbox: Option<YadifVideoToolboxOptions>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
@@ -532,6 +534,15 @@ pub struct YadifCudaOptions {
     pub mode: Option<String>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct YadifVideoToolboxOptions {
+    /// Value for the `yadif_videotoolbox` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`, `-`.
+    #[serde(default, deserialize_with = "deserialize_filter_option")]
+    #[schemars(regex(pattern = r"^[a-z0-9_.+-]+$"))]
+    pub mode: Option<String>,
+}
+
 impl From<VideoFilterOptionsConfig> for ffpipeline::output_settings::VideoFilterOptions {
     fn from(value: VideoFilterOptionsConfig) -> Self {
         ffpipeline::output_settings::VideoFilterOptions {
@@ -572,6 +583,9 @@ impl From<VideoFilterOptionsConfig> for ffpipeline::output_settings::VideoFilter
             },
             yadif_cuda: ffpipeline::output_settings::YadifCudaOptions {
                 mode: value.yadif_cuda.and_then(|o| o.mode),
+            },
+            yadif_videotoolbox: ffpipeline::output_settings::YadifVideoToolboxOptions {
+                mode: value.yadif_videotoolbox.and_then(|o| o.mode),
             },
         }
     }

@@ -1,5 +1,5 @@
 {
-  "$id": "https://ersatztv.org/channel/version/0.1.7",
+  "$id": "https://ersatztv.org/channel/version/0.1.8",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ChannelConfig",
   "description": "Settings for one channel: where its playout is, which ffmpeg to use, and the output format.\nA relative path in any of these settings is relative to the file that sets it.",
@@ -789,6 +789,18 @@
             }
           ],
           "default": null
+        },
+        "yadif_videotoolbox": {
+          "description": "Options for the `yadif_videotoolbox` filter, used for VideoToolbox deinterlacing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/YadifVideoToolboxOptions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false
@@ -893,7 +905,8 @@
             "tonemap_opencl": null,
             "w3fdif": null,
             "yadif": null,
-            "yadif_cuda": null
+            "yadif_cuda": null,
+            "yadif_videotoolbox": null
           }
         },
         "format": {
@@ -1006,6 +1019,21 @@
       "properties": {
         "mode": {
           "description": "Value for the `yadif` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`, `-`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "pattern": "^[a-z0-9_.+-]+$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "YadifVideoToolboxOptions": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "Value for the `yadif_videotoolbox` `mode` option. Allowed characters: a-z, 0-9, `_`, `.`, `+`, `-`.",
           "type": [
             "string",
             "null"

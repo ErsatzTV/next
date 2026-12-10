@@ -128,6 +128,8 @@ pub enum KnownVideoFilter {
     Yadif,
     #[strum(serialize = "yadif_cuda")]
     YadifCuda,
+    #[strum(serialize = "yadif_videotoolbox")]
+    YadifVideoToolbox,
 }
 
 #[derive(Display, EnumIter, IntoStaticStr, Debug, PartialEq)]

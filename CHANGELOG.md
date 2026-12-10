@@ -9,7 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Added
 - NVIDIA: use hardware-accelerated overlay with 8-bit and 10-bit content
   - This also removes an extra format conversion from most overlay pipelines
-- VideoToolbox: perform format conversions in hardware using `scale_vt`
+- VideoToolbox:
+  - Perform format conversions in hardware using `scale_vt`
+  - Perform deinterlacing in hardware using `yadif_videotoolbox`
 
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
