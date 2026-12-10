@@ -220,10 +220,17 @@ async fn run(args: Args) -> Result<(), ChannelError> {
                 .unwrap_or(Path::new("ffmpeg"));
             let hw_accel = channel_session::probe_hw_accel(&channel_config);
 
+            let configured_accel = channel_config
+                .normalization
+                .video
+                .accel
+                .as_ref()
+                .map(|a| a.known_accel());
             let ffmpeg_info = FfmpegInfo::load(
                 ffmpeg_path,
                 &channel_config.ffmpeg.disabled_filters,
                 &channel_config.ffmpeg.preferred_filters,
+                configured_accel.as_ref(),
             )
             .await?;
 

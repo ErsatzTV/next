@@ -671,6 +671,19 @@ pub enum HardwareAccel {
 }
 
 impl HardwareAccel {
+    pub fn known_accel(&self) -> ffpipeline::ffmpeg_info::KnownHardwareAccel {
+        use ffpipeline::ffmpeg_info::KnownHardwareAccel;
+        match self {
+            HardwareAccel::Amf => KnownHardwareAccel::Amf,
+            HardwareAccel::Cuda => KnownHardwareAccel::Cuda,
+            HardwareAccel::Qsv => KnownHardwareAccel::Qsv,
+            HardwareAccel::Rkmpp => KnownHardwareAccel::Rkmpp,
+            HardwareAccel::Vaapi => KnownHardwareAccel::Vaapi,
+            HardwareAccel::VideoToolbox => KnownHardwareAccel::VideoToolbox,
+            HardwareAccel::Vulkan => KnownHardwareAccel::Vulkan,
+        }
+    }
+
     pub fn to_pipeline(
         &self,
         channel_config: &ChannelConfig,
