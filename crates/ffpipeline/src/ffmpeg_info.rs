@@ -118,6 +118,8 @@ pub enum KnownVideoFilter {
     TransposeCuda,
     #[strum(serialize = "transpose_vaapi")]
     TransposeVaapi,
+    #[strum(serialize = "transpose_vt")]
+    TransposeVt,
     #[strum(serialize = "vpp_amf")]
     VppAmf,
     #[strum(serialize = "vpp_qsv")]

@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - VideoToolbox:
   - Perform format conversions in hardware using `scale_vt`
   - Perform deinterlacing in hardware using `yadif_videotoolbox`
+  - Perform rotation in hardware using `transpose_vt`
 
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9

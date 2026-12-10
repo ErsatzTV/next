@@ -11,7 +11,9 @@ use crate::pipeline::{
 };
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::{MetadataBsf, VideoCodec};
-use crate::video_filter::{DeinterlaceFilter, ScaleFilter, VideoFilter, VideoFilterOp};
+use crate::video_filter::{
+    DeinterlaceFilter, ScaleFilter, TransposeDir, TransposeFilter, VideoFilter, VideoFilterOp,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoToolbox {
@@ -54,6 +56,12 @@ impl HwAccel for VideoToolbox {
                     mode: filter_options.yadif_videotoolbox.mode.clone(),
                 }
                 .into()
+            }
+
+            VideoFilter::Transpose(TransposeFilter { dir: Some(dir), .. })
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::TransposeVt) =>
+            {
+                TransposeVt { dir: *dir }.into()
             }
 
             _ => video_filter.clone(),
@@ -274,6 +282,30 @@ impl VideoFilterOp for YadifVideoToolbox {
     fn as_arg(&self) -> Option<String> {
         let mode = self.mode.as_deref().unwrap_or("0");
         Some(format!("yadif_videotoolbox=mode={mode}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransposeVt {
+    pub(crate) dir: TransposeDir,
+}
+
+impl VideoFilterOp for TransposeVt {
+    fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
+        None
+    }
+
+    fn apply_to(&self, state: &mut FrameState) {
+        state.apply_rotation();
+        state.surface = FrameSurface::VideoToolbox;
+    }
+
+    fn required_surface(&self) -> Option<FrameSurface> {
+        Some(FrameSurface::VideoToolbox)
+    }
+
+    fn as_arg(&self) -> Option<String> {
+        Some(format!("transpose_vt={}", self.dir as u32))
     }
 }
 
@@ -563,5 +595,85 @@ mod tests {
         assert!(!state.is_interlaced);
         assert_eq!(state.surface, FrameSurface::VideoToolbox);
         assert_eq!(state.pixel_format, PixelFormat::Yuv420p);
+    }
+
+    fn transpose_vt_ffmpeg_info() -> FfmpegInfo {
+        FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::TransposeVt.to_string()]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn transpose_uses_transpose_vt() {
+        let vt = video_toolbox();
+        let state = vt_frame_state(PixelFormat::Nv12);
+
+        for (dir, expected_arg) in [
+            (TransposeDir::Clock, "transpose_vt=1"),
+            (TransposeDir::CClock, "transpose_vt=2"),
+            (TransposeDir::Reversal, "transpose_vt=4"),
+        ] {
+            let filter = TransposeFilter { dir: Some(dir) }.into();
+            let result = vt.best_filter(
+                &filter,
+                &transpose_vt_ffmpeg_info(),
+                &state,
+                &VideoFilterOptions::default(),
+            );
+            assert!(
+                matches!(result, VideoFilter::TransposeVt(_)),
+                "expected TransposeVt for {dir:?}, got {:?}",
+                result.as_arg()
+            );
+            assert_eq!(result.as_arg().as_deref(), Some(expected_arg));
+        }
+    }
+
+    #[test]
+    fn transpose_stays_software_without_transpose_vt() {
+        let vt = video_toolbox();
+        let state = vt_frame_state(PixelFormat::Nv12);
+        let filter = TransposeFilter {
+            dir: Some(TransposeDir::CClock),
+        }
+        .into();
+
+        let result = vt.best_filter(
+            &filter,
+            &FfmpegInfo::default(),
+            &state,
+            &VideoFilterOptions::default(),
+        );
+        assert!(
+            matches!(result, VideoFilter::Transpose(_)),
+            "expected software transpose, got {:?}",
+            result.as_arg()
+        );
+    }
+
+    #[test]
+    fn transpose_vt_apply_to_rotates_on_vt_surface() {
+        let mut state = FrameState {
+            rotation: Some(90),
+            surface: FrameSurface::System,
+            ..vt_frame_state(PixelFormat::Nv12)
+        };
+
+        let filter = TransposeVt {
+            dir: TransposeDir::CClock,
+        };
+        assert_eq!(filter.required_surface(), Some(FrameSurface::VideoToolbox));
+        filter.apply_to(&mut state);
+
+        assert_eq!(state.rotation, None);
+        assert_eq!(
+            state.size,
+            FrameSize {
+                width: 1080,
+                height: 1920,
+            }
+        );
+        assert_eq!(state.surface, FrameSurface::VideoToolbox);
     }
 }
