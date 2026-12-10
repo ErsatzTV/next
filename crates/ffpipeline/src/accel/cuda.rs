@@ -87,10 +87,10 @@ impl HwAccel for Cuda {
                 }
                 .into()
             }
-            // pad_cuda only supports 8-bit content
+            // patched pad_cuda (ErsatzTV-ffmpeg 0047) supports 8-, 10- and 16-bit YUV formats
             VideoFilter::Pad(PadFilter { size, .. })
                 if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadCuda)
-                    && current_state.pixel_format.bit_depth() == 8 =>
+                    && pad_cuda_supports_pixel_format(current_state.pixel_format) =>
             {
                 PadCuda { size: *size }.into()
             }
@@ -376,6 +376,21 @@ impl VideoFilterOp for ScaleCuda {
 #[derive(Debug, Clone)]
 pub struct PadCuda {
     pub(crate) size: Option<FrameSize>,
+}
+
+fn pad_cuda_supports_pixel_format(pixel_format: PixelFormat) -> bool {
+    pixel_format.bit_depth() == 8
+        || matches!(
+            pixel_format,
+            PixelFormat::Yuv420p10le
+                | PixelFormat::Yuv422p10le
+                | PixelFormat::Yuv444p10le
+                | PixelFormat::Yuv444p16le
+                | PixelFormat::P010
+                | PixelFormat::P210
+                | PixelFormat::P016
+                | PixelFormat::P216
+        )
 }
 
 impl VideoFilterOp for PadCuda {
@@ -854,5 +869,44 @@ mod tests {
                 main_pixel_format: PixelFormat::P010
             })
         ));
+    }
+
+    #[test]
+    fn pad_cuda_supports_8bit_and_10bit_formats() {
+        let cuda = cuda(4);
+        let info = FfmpegInfo {
+            video_filters: std::collections::HashSet::from([KnownVideoFilter::PadCuda.to_string()]),
+            ..Default::default()
+        };
+        let opts = VideoFilterOptions::default();
+        let pad = VideoFilter::Pad(PadFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: crate::output_settings::ScalingMode::ScaleAndPad,
+        });
+
+        for pf in [
+            PixelFormat::Nv12,
+            PixelFormat::Yuv420p,
+            PixelFormat::P010,
+            PixelFormat::P016,
+            PixelFormat::Yuv420p10le,
+        ] {
+            let result = cuda.best_filter(&pad, &info, &test_state(pf), &opts);
+            assert!(
+                matches!(result, VideoFilter::PadCuda(_)),
+                "expected PadCuda for {pf:?}"
+            );
+        }
+
+        for pf in [PixelFormat::Yuv420p12le, PixelFormat::Yuva420p10le] {
+            let result = cuda.best_filter(&pad, &info, &test_state(pf), &opts);
+            assert!(
+                matches!(result, VideoFilter::Pad(_)),
+                "expected software Pad fallback for {pf:?}"
+            );
+        }
     }
 }
