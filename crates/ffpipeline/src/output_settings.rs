@@ -80,6 +80,7 @@ pub struct VideoFilterOptions {
     pub w3fdif: W3fdifOptions,
     pub yadif: YadifOptions,
     pub yadif_cuda: YadifCudaOptions,
+    pub yadif_videotoolbox: YadifVideoToolboxOptions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -156,6 +157,11 @@ pub struct YadifOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct YadifCudaOptions {
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct YadifVideoToolboxOptions {
     pub mode: Option<String>,
 }
 

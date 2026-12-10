@@ -11,7 +11,7 @@ use crate::pipeline::{
 };
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::{MetadataBsf, VideoCodec};
-use crate::video_filter::{ScaleFilter, VideoFilter, VideoFilterOp};
+use crate::video_filter::{DeinterlaceFilter, ScaleFilter, VideoFilter, VideoFilterOp};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoToolbox {
@@ -30,7 +30,7 @@ impl HwAccel for VideoToolbox {
         video_filter: &VideoFilter,
         ffmpeg_info: &FfmpegInfo,
         current_state: &FrameState,
-        _filter_options: &VideoFilterOptions,
+        filter_options: &VideoFilterOptions,
     ) -> VideoFilter {
         match video_filter {
             VideoFilter::Scale(ScaleFilter { size, .. })
@@ -43,6 +43,19 @@ impl HwAccel for VideoToolbox {
                 }
                 .into()
             }
+
+            VideoFilter::Deinterlace(DeinterlaceFilter {
+                input_is_interlaced,
+                ..
+            }) if *input_is_interlaced
+                && ffmpeg_info.has_video_filter(&KnownVideoFilter::YadifVideoToolbox) =>
+            {
+                YadifVideoToolbox {
+                    mode: filter_options.yadif_videotoolbox.mode.clone(),
+                }
+                .into()
+            }
+
             _ => video_filter.clone(),
         }
     }
@@ -239,13 +252,40 @@ impl VideoFilterOp for ScaleVt {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct YadifVideoToolbox {
+    pub mode: Option<String>,
+}
+
+impl VideoFilterOp for YadifVideoToolbox {
+    fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
+        None
+    }
+
+    fn apply_to(&self, state: &mut FrameState) {
+        state.is_interlaced = false;
+        state.surface = FrameSurface::VideoToolbox;
+    }
+
+    fn required_surface(&self) -> Option<FrameSurface> {
+        Some(FrameSurface::VideoToolbox)
+    }
+
+    fn as_arg(&self) -> Option<String> {
+        let mode = self.mode.as_deref().unwrap_or("0");
+        Some(format!("yadif_videotoolbox=mode={mode}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use super::*;
     use crate::frame_rate::FrameRate;
+    use crate::output_settings::{YadifOptions, YadifVideoToolboxOptions};
     use crate::probe::CodecType;
+    use crate::video_filter::{SoftwareDeinterlaceFilter, SoftwareDeinterlaceOptions};
 
     fn video_toolbox() -> VideoToolbox {
         VideoToolbox::new(VideoToolboxCapabilities {
@@ -412,5 +452,116 @@ mod tests {
             })
             .collect();
         assert_eq!(args, vec!["scale_vt=w=1280:h=720:format=p010,setsar=1"]);
+    }
+
+    fn sw_deinterlace(input_is_interlaced: bool) -> VideoFilter {
+        VideoFilter::Deinterlace(DeinterlaceFilter {
+            filter: SoftwareDeinterlaceFilter::Yadif(YadifOptions::default()),
+            options: SoftwareDeinterlaceOptions::default(),
+            input_is_interlaced,
+        })
+    }
+
+    fn yadif_vt_ffmpeg_info() -> FfmpegInfo {
+        FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::YadifVideoToolbox.to_string()]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deinterlace_uses_yadif_videotoolbox() {
+        let vt = video_toolbox();
+        let state = FrameState {
+            is_interlaced: true,
+            ..vt_frame_state(PixelFormat::Nv12)
+        };
+
+        let result = vt.best_filter(
+            &sw_deinterlace(true),
+            &yadif_vt_ffmpeg_info(),
+            &state,
+            &VideoFilterOptions::default(),
+        );
+        assert!(
+            matches!(result, VideoFilter::YadifVideoToolbox(_)),
+            "expected YadifVideoToolbox, got {:?}",
+            result.as_arg()
+        );
+        assert_eq!(
+            result.as_arg().as_deref(),
+            Some("yadif_videotoolbox=mode=0")
+        );
+
+        let filter_options = VideoFilterOptions {
+            yadif_videotoolbox: YadifVideoToolboxOptions {
+                mode: Some(String::from("send_field")),
+            },
+            ..Default::default()
+        };
+        let result = vt.best_filter(
+            &sw_deinterlace(true),
+            &yadif_vt_ffmpeg_info(),
+            &state,
+            &filter_options,
+        );
+        assert_eq!(
+            result.as_arg().as_deref(),
+            Some("yadif_videotoolbox=mode=send_field")
+        );
+    }
+
+    #[test]
+    fn deinterlace_stays_software_without_yadif_videotoolbox() {
+        let vt = video_toolbox();
+        let state = FrameState {
+            is_interlaced: true,
+            ..vt_frame_state(PixelFormat::Nv12)
+        };
+
+        let result = vt.best_filter(
+            &sw_deinterlace(true),
+            &FfmpegInfo::default(),
+            &state,
+            &VideoFilterOptions::default(),
+        );
+        assert!(
+            matches!(result, VideoFilter::Deinterlace(_)),
+            "expected software deinterlace, got {:?}",
+            result.as_arg()
+        );
+    }
+
+    #[test]
+    fn deinterlace_stays_software_for_progressive_input() {
+        let vt = video_toolbox();
+        let result = vt.best_filter(
+            &sw_deinterlace(false),
+            &yadif_vt_ffmpeg_info(),
+            &vt_frame_state(PixelFormat::Nv12),
+            &VideoFilterOptions::default(),
+        );
+        assert!(
+            matches!(result, VideoFilter::Deinterlace(_)),
+            "expected software deinterlace, got {:?}",
+            result.as_arg()
+        );
+    }
+
+    #[test]
+    fn yadif_videotoolbox_apply_to_clears_interlaced_on_vt_surface() {
+        let mut state = FrameState {
+            is_interlaced: true,
+            surface: FrameSurface::System,
+            ..vt_frame_state(PixelFormat::Yuv420p)
+        };
+
+        let filter = YadifVideoToolbox { mode: None };
+        assert_eq!(filter.required_surface(), Some(FrameSurface::VideoToolbox));
+        filter.apply_to(&mut state);
+
+        assert!(!state.is_interlaced);
+        assert_eq!(state.surface, FrameSurface::VideoToolbox);
+        assert_eq!(state.pixel_format, PixelFormat::Yuv420p);
     }
 }

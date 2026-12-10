@@ -101,6 +101,7 @@ pub enum VideoFilter {
     BwdifVulkan(accel::vulkan::BwdifVulkan),
     // VideoToolbox hardware filters
     ScaleVt(accel::video_toolbox::ScaleVt),
+    YadifVideoToolbox(accel::video_toolbox::YadifVideoToolbox),
 }
 
 // --- Software filter structs ---
