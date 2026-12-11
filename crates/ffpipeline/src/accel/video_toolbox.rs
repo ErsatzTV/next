@@ -12,7 +12,8 @@ use crate::pipeline::{
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::{MetadataBsf, VideoCodec};
 use crate::video_filter::{
-    DeinterlaceFilter, ScaleFilter, TransposeDir, TransposeFilter, VideoFilter, VideoFilterOp,
+    DeinterlaceFilter, PadFilter, ScaleFilter, TransposeDir, TransposeFilter, VideoFilter,
+    VideoFilterOp,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +45,13 @@ impl HwAccel for VideoToolbox {
                     format: None,
                 }
                 .into()
+            }
+
+            VideoFilter::Pad(PadFilter { size, .. })
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadVideoToolbox)
+                    && !current_state.pixel_format.has_alpha() =>
+            {
+                PadVideoToolbox { size: *size }.into()
             }
 
             VideoFilter::Deinterlace(DeinterlaceFilter {
@@ -257,6 +265,37 @@ impl VideoFilterOp for ScaleVt {
             }
             Some(arg)
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PadVideoToolbox {
+    pub(crate) size: Option<FrameSize>,
+}
+
+impl VideoFilterOp for PadVideoToolbox {
+    fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
+        None
+    }
+
+    fn apply_to(&self, state: &mut FrameState) {
+        if let Some(size) = &self.size {
+            state.size = *size;
+            state.surface = FrameSurface::VideoToolbox;
+        }
+    }
+
+    fn required_surface(&self) -> Option<FrameSurface> {
+        Some(FrameSurface::VideoToolbox)
+    }
+
+    fn as_arg(&self) -> Option<String> {
+        self.size.as_ref().map(|s| {
+            format!(
+                "pad_videotoolbox={}:{}:-1:-1:color=black",
+                s.width, s.height
+            )
+        })
     }
 }
 
@@ -675,5 +714,57 @@ mod tests {
             }
         );
         assert_eq!(state.surface, FrameSurface::VideoToolbox);
+    }
+
+    #[test]
+    fn pad_uses_pad_videotoolbox_when_available() {
+        use crate::output_settings::ScalingMode;
+
+        let vt = video_toolbox();
+        let with_pad = FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::PadVideoToolbox.to_string()]),
+            ..Default::default()
+        };
+        let pad: VideoFilter = PadFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+        }
+        .into();
+
+        for pf in [PixelFormat::Nv12, PixelFormat::P010, PixelFormat::Yuv420p] {
+            let result = vt.best_filter(
+                &pad,
+                &with_pad,
+                &vt_frame_state(pf),
+                &VideoFilterOptions::default(),
+            );
+            assert!(
+                matches!(result, VideoFilter::PadVideoToolbox(_)),
+                "expected PadVideoToolbox for {pf:?}, got {result:?}"
+            );
+            assert_eq!(
+                result.as_arg().as_deref(),
+                Some("pad_videotoolbox=1920:1080:-1:-1:color=black")
+            );
+        }
+
+        let alpha = vt.best_filter(
+            &pad,
+            &with_pad,
+            &vt_frame_state(PixelFormat::Bgra),
+            &VideoFilterOptions::default(),
+        );
+        assert!(matches!(alpha, VideoFilter::Pad(_)));
+
+        let without_pad = vt.best_filter(
+            &pad,
+            &FfmpegInfo::default(),
+            &vt_frame_state(PixelFormat::Nv12),
+            &VideoFilterOptions::default(),
+        );
+        assert!(matches!(without_pad, VideoFilter::Pad(_)));
     }
 }

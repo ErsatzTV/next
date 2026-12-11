@@ -100,6 +100,8 @@ pub enum KnownVideoFilter {
     PadOpencl,
     #[strum(serialize = "pad_vaapi")]
     PadVaapi,
+    #[strum(serialize = "pad_videotoolbox")]
+    PadVideoToolbox,
     #[strum(serialize = "scale_cuda")]
     ScaleCuda,
     #[strum(serialize = "scale_rkrga")]
