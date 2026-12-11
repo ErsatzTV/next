@@ -8,6 +8,7 @@ use crate::filter_chain::PipelineFilter;
 use crate::frame_size::FrameSize;
 use crate::hw_accel::{HwAccel, HwDecoder};
 use crate::output_settings::VideoFilterOptions;
+use crate::overlay_filter::{FramePoint, OverlayFilter, OverlayKind, OverlayKindOp};
 use crate::pipeline::{
     EncodeFormat, FrameState, FrameSurface, HdrFormat, HwPixelFormat, PixelFormat, SurfaceSet,
     VideoFormat,
@@ -15,7 +16,7 @@ use crate::pipeline::{
 use crate::probe::ProbeResultVideoStream;
 use crate::video_codec::{MetadataBsf, VideoCodec};
 use crate::video_filter::{
-    HwDownloadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp,
+    HwDownloadFilter, PadFilter, ScaleFilter, ToneMapFilter, VideoFilter, VideoFilterOp,
 };
 
 const VPP_AMF_OUT_PRIMARIES_OPTION: &str = "out_primaries";
@@ -73,8 +74,20 @@ impl HwAccel for Amf {
         match video_filter {
             VideoFilter::Scale(ScaleFilter {
                 size: Some(size), ..
-            }) if ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf) => {
+            }) if ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf)
+                && !current_state.pixel_format.has_alpha() =>
+            {
                 VppAmf::scale(*size).into()
+            }
+            VideoFilter::Pad(PadFilter { size, .. })
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadAmf)
+                    && !current_state.pixel_format.has_alpha()
+                    && matches!(
+                        current_state.pixel_format,
+                        PixelFormat::Nv12 | PixelFormat::P010
+                    ) =>
+            {
+                PadAmf { size: *size }.into()
             }
             // The converter reads the transfer characteristics the decoder stamped on the
             // surface, so only surfaces straight from the AMF decoder can be tone mapped.
@@ -92,6 +105,32 @@ impl HwAccel for Amf {
                 VppAmf::tonemap(ffmpeg_info).into()
             }
             _ => video_filter.clone(),
+        }
+    }
+
+    fn best_overlay(
+        &self,
+        overlay_filter: &OverlayFilter,
+        ffmpeg_info: &FfmpegInfo,
+        current_state: &FrameState,
+        _filter_options: &VideoFilterOptions,
+    ) -> OverlayFilter {
+        match overlay_filter.kind {
+            OverlayKind::Software(_)
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf)
+                    && self.capabilities.vpp_supports_format(&PixelFormat::Bgra)
+                    && (current_state.pixel_format.bit_depth() == 8
+                        || self.capabilities.vpp_supports_format(&PixelFormat::P010)
+                        || (current_state.surface == FrameSurface::Amf
+                            && current_state.pixel_format == PixelFormat::P010)) =>
+            {
+                let main_pixel_format = match current_state.pixel_format.bit_depth() {
+                    10 => PixelFormat::P010,
+                    _ => PixelFormat::Nv12,
+                };
+                overlay_filter.with_kind(OverlayKind::Amf(AmfOverlay { main_pixel_format }))
+            }
+            _ => overlay_filter.clone(),
         }
     }
 
@@ -395,6 +434,70 @@ impl VideoFilterOp for VppAmf {
             }
 
             Some(arg)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PadAmf {
+    pub(crate) size: Option<FrameSize>,
+}
+
+impl VideoFilterOp for PadAmf {
+    fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
+        None
+    }
+
+    fn apply_to(&self, state: &mut FrameState) {
+        if let Some(size) = &self.size {
+            state.size = *size;
+            state.surface = FrameSurface::Amf;
+        }
+    }
+
+    fn required_surface(&self) -> Option<FrameSurface> {
+        Some(FrameSurface::Amf)
+    }
+
+    fn as_arg(&self) -> Option<String> {
+        self.size
+            .as_ref()
+            .map(|s| format!("pad_amf={}:{}:-1:-1:color=black", s.width, s.height))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AmfOverlay {
+    pub(crate) main_pixel_format: PixelFormat,
+}
+
+impl OverlayKindOp for AmfOverlay {
+    fn apply_to(&self, state: &mut FrameState) {
+        state.pixel_format = self.main_pixel_format;
+        state.surface = FrameSurface::Amf;
+    }
+
+    fn main_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            pixel_format: self.main_pixel_format,
+            surface: FrameSurface::Amf,
+            ..current_state.clone()
+        }
+    }
+
+    fn secondary_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            pixel_format: PixelFormat::Bgra,
+            surface: FrameSurface::Amf,
+            ..current_state.clone()
+        }
+    }
+
+    fn as_arg(&self, location: Option<FramePoint>) -> Option<String> {
+        if let Some(location) = location {
+            Some(format!("overlay_amf=x={}:y={}", location.x, location.y))
+        } else {
+            Some(String::from("overlay_amf=x=(W-w)/2:y=(H-h)/2"))
         }
     }
 }
@@ -1116,5 +1219,156 @@ mod tests {
                 .as_deref(),
             Some("vpp_amf=format=nv12")
         );
+    }
+
+    #[test]
+    fn best_filter_uses_pad_amf_for_nv12_and_p010() {
+        let amf = make_amf();
+        let mut info = make_ffmpeg_info();
+        info.video_filters
+            .insert(KnownVideoFilter::PadAmf.to_string());
+        let pad = VideoFilter::Pad(PadFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+        });
+
+        for pf in [PixelFormat::Nv12, PixelFormat::P010] {
+            let state = FrameState {
+                surface: FrameSurface::Amf,
+                pixel_format: pf,
+                ..sdr_amf_state()
+            };
+            let result = amf.best_filter(&pad, &info, &state, &VideoFilterOptions::default());
+            assert!(
+                matches!(result, VideoFilter::PadAmf(_)),
+                "expected PadAmf for {pf:?}, got {result:?}"
+            );
+            assert_eq!(
+                result.as_arg().as_deref(),
+                Some("pad_amf=1920:1080:-1:-1:color=black")
+            );
+        }
+
+        for pf in [
+            PixelFormat::Yuv420p,
+            PixelFormat::Yuv420p10le,
+            PixelFormat::Yuva420p,
+            PixelFormat::Bgra,
+        ] {
+            let state = FrameState {
+                surface: FrameSurface::Amf,
+                pixel_format: pf,
+                ..sdr_amf_state()
+            };
+            let result = amf.best_filter(&pad, &info, &state, &VideoFilterOptions::default());
+            assert!(
+                matches!(result, VideoFilter::Pad(_)),
+                "expected software Pad for {pf:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn best_overlay_uses_overlay_amf_when_available() {
+        use crate::overlay_filter::{OverlaySource, SoftwareOverlay};
+
+        let amf = make_amf();
+        let amf_p010 = make_amf_with_vpp(&[AMF_SURFACE_NV12, AMF_SURFACE_P010, AMF_SURFACE_BGRA]);
+        let mut info = make_ffmpeg_info();
+        info.video_filters
+            .insert(KnownVideoFilter::OverlayAmf.to_string());
+
+        let sw_overlay = OverlayFilter {
+            kind: OverlayKind::Software(SoftwareOverlay::default()),
+            secondary: Vec::new(),
+            secondary_initial_state: sdr_amf_state(),
+            secondary_source: OverlaySource::Subtitle,
+            location: Some(FramePoint { x: 40, y: 20 }),
+        };
+
+        // 8-bit AMF -> AmfOverlay(Nv12)
+        let res = amf.best_overlay(
+            &sw_overlay,
+            &info,
+            &sdr_amf_state(),
+            &VideoFilterOptions::default(),
+        );
+        assert!(matches!(
+            res.kind,
+            OverlayKind::Amf(AmfOverlay {
+                main_pixel_format: PixelFormat::Nv12
+            })
+        ));
+        assert_eq!(
+            res.kind.as_arg(res.location.clone()).as_deref(),
+            Some("overlay_amf=x=40:y=20")
+        );
+        assert_eq!(
+            res.kind.as_arg(None).as_deref(),
+            Some("overlay_amf=x=(W-w)/2:y=(H-h)/2")
+        );
+
+        // 10-bit System without converter P010 stays software
+        let sw_10 = FrameState {
+            surface: FrameSurface::System,
+            pixel_format: PixelFormat::Yuv420p10le,
+            ..sdr_amf_state()
+        };
+        let res = amf.best_overlay(&sw_overlay, &info, &sw_10, &VideoFilterOptions::default());
+        assert!(matches!(res.kind, OverlayKind::Software(_)));
+
+        // 10-bit System with converter P010 uses AmfOverlay(P010)
+        let res = amf_p010.best_overlay(&sw_overlay, &info, &sw_10, &VideoFilterOptions::default());
+        assert!(matches!(
+            res.kind,
+            OverlayKind::Amf(AmfOverlay {
+                main_pixel_format: PixelFormat::P010
+            })
+        ));
+
+        // 10-bit already on AMF surface uses AmfOverlay(P010)
+        let res = amf.best_overlay(
+            &sw_overlay,
+            &info,
+            &hdr_amf_state(),
+            &VideoFilterOptions::default(),
+        );
+        assert!(matches!(
+            res.kind,
+            OverlayKind::Amf(AmfOverlay {
+                main_pixel_format: PixelFormat::P010
+            })
+        ));
+    }
+
+    #[test]
+    fn best_filter_keeps_alpha_scale_in_software() {
+        let amf = make_amf();
+        let info = make_ffmpeg_info();
+        let scale = VideoFilter::Scale(ScaleFilter {
+            size: Some(FrameSize {
+                width: 192,
+                height: 192,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            input_is_anamorphic: false,
+            flags: None,
+        });
+
+        for pf in [PixelFormat::Bgra, PixelFormat::Rgba, PixelFormat::Yuva420p] {
+            let state = FrameState {
+                surface: FrameSurface::System,
+                pixel_format: pf,
+                ..sdr_amf_state()
+            };
+            let result = amf.best_filter(&scale, &info, &state, &VideoFilterOptions::default());
+            assert!(
+                matches!(result, VideoFilter::Scale(_)),
+                "expected software Scale for {pf:?}, got {result:?}"
+            );
+        }
     }
 }

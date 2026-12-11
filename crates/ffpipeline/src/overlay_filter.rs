@@ -1,5 +1,6 @@
 use enum_dispatch::enum_dispatch;
 
+use crate::accel::amf::AmfOverlay;
 use crate::accel::cuda::CudaOverlay;
 use crate::accel::qsv::QsvOverlay;
 use crate::accel::vaapi::VaapiOverlay;
@@ -42,6 +43,7 @@ pub enum OverlaySource {
 #[enum_dispatch(OverlayKindOp)]
 pub enum OverlayKind {
     Software(SoftwareOverlay),
+    Amf(AmfOverlay),
     Cuda(CudaOverlay),
     Qsv(QsvOverlay),
     Vaapi(VaapiOverlay),

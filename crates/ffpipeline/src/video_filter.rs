@@ -70,6 +70,7 @@ pub enum VideoFilter {
     SetSar(SetSarFilter),
     // AMF hardware filters
     VppAmf(accel::amf::VppAmf),
+    PadAmf(accel::amf::PadAmf),
     // CUDA hardware filters
     ScaleCuda(accel::cuda::ScaleCuda),
     PadCuda(accel::cuda::PadCuda),
@@ -118,6 +119,7 @@ impl HwUploadFilter {
     fn target_pixel_format(surface: &FrameSurface, pixel_format: &PixelFormat) -> PixelFormat {
         match (&surface, pixel_format.bit_depth(), pixel_format.has_alpha()) {
             (_, 10.., _) => PixelFormat::P010,
+            (FrameSurface::Amf, 8, true) => PixelFormat::Bgra,
             (FrameSurface::Cuda, 8, true) => PixelFormat::Yuva420p,
             (FrameSurface::Vaapi, 8, true) => PixelFormat::Bgra,
             (FrameSurface::Qsv, 8, true) => PixelFormat::Bgra,

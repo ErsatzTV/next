@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - Rotate in hardware using `transpose_vt`
   - Pad in hardware using `pad_videotoolbox`
   - Overlay in hardware using `overlay_videotoolbox`
+- AMF:
+  - Pad in hardware using `pad_amf`
+  - Overlay in hardware using `overlay_amf`
 
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
