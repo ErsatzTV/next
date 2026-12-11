@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - Deinterlace in hardware using `yadif_videotoolbox`
   - Rotate in hardware using `transpose_vt`
   - Pad in hardware using `pad_videotoolbox`
+  - Overlay in hardware using `overlay_videotoolbox`
 
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9

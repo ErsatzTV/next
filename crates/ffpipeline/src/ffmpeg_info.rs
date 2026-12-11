@@ -94,6 +94,8 @@ pub enum KnownVideoFilter {
     OverlayQsv,
     #[strum(serialize = "overlay_vaapi")]
     OverlayVaapi,
+    #[strum(serialize = "overlay_videotoolbox")]
+    OverlayVideoToolbox,
     #[strum(serialize = "pad_cuda")]
     PadCuda,
     #[strum(serialize = "pad_opencl")]

@@ -6,6 +6,7 @@ use crate::ffmpeg_info::{FfmpegInfo, KnownHardwareAccel, KnownVideoFilter};
 use crate::frame_size::FrameSize;
 use crate::hw_accel::{HwAccel, HwDecoder};
 use crate::output_settings::VideoFilterOptions;
+use crate::overlay_filter::{FramePoint, OverlayFilter, OverlayKind, OverlayKindOp};
 use crate::pipeline::{
     EncodeFormat, FrameState, FrameSurface, PixelFormat, SurfaceSet, VideoFormat,
 };
@@ -73,6 +74,29 @@ impl HwAccel for VideoToolbox {
             }
 
             _ => video_filter.clone(),
+        }
+    }
+
+    fn best_overlay(
+        &self,
+        overlay_filter: &OverlayFilter,
+        ffmpeg_info: &FfmpegInfo,
+        current_state: &FrameState,
+        _filter_options: &VideoFilterOptions,
+    ) -> OverlayFilter {
+        match overlay_filter.kind {
+            OverlayKind::Software(_)
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayVideoToolbox) =>
+            {
+                let main_pixel_format = match current_state.pixel_format.bit_depth() {
+                    10 => PixelFormat::P010,
+                    _ => PixelFormat::Nv12,
+                };
+                overlay_filter.with_kind(OverlayKind::VideoToolbox(VideoToolboxOverlay {
+                    main_pixel_format,
+                }))
+            }
+            _ => overlay_filter.clone(),
         }
     }
 
@@ -345,6 +369,41 @@ impl VideoFilterOp for TransposeVt {
 
     fn as_arg(&self) -> Option<String> {
         Some(format!("transpose_vt={}", self.dir as u32))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoToolboxOverlay {
+    pub(crate) main_pixel_format: PixelFormat,
+}
+
+impl OverlayKindOp for VideoToolboxOverlay {
+    fn apply_to(&self, state: &mut FrameState) {
+        state.pixel_format = self.main_pixel_format;
+        state.surface = FrameSurface::VideoToolbox;
+    }
+
+    fn main_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            pixel_format: self.main_pixel_format,
+            surface: FrameSurface::VideoToolbox,
+            ..current_state.clone()
+        }
+    }
+
+    fn secondary_input_state(&self, current_state: &FrameState) -> FrameState {
+        FrameState {
+            pixel_format: PixelFormat::Bgra,
+            surface: FrameSurface::VideoToolbox,
+            ..current_state.clone()
+        }
+    }
+
+    fn as_arg(&self, location: Option<FramePoint>) -> Option<String> {
+        // overlay_videotoolbox takes integer x/y, not expressions; None is only used for
+        // full-frame padded subtitles where (0, 0) is already centered
+        let (x, y) = location.map_or((0, 0), |l| (l.x, l.y));
+        Some(format!("overlay_videotoolbox=x={x}:y={y}"))
     }
 }
 
@@ -766,5 +825,122 @@ mod tests {
             &VideoFilterOptions::default(),
         );
         assert!(matches!(without_pad, VideoFilter::Pad(_)));
+    }
+
+    fn test_overlay(location: Option<FramePoint>) -> OverlayFilter {
+        use crate::overlay_filter::{OverlaySource, SoftwareOverlay};
+
+        OverlayFilter {
+            kind: SoftwareOverlay::default().into(),
+            secondary: Vec::new(),
+            secondary_initial_state: FrameState {
+                surface: FrameSurface::System,
+                ..vt_frame_state(PixelFormat::Bgra)
+            },
+            secondary_source: OverlaySource::Graphics(0),
+            location,
+        }
+    }
+
+    #[test]
+    fn overlay_uses_overlay_videotoolbox_when_available() {
+        let vt = video_toolbox();
+        let with_overlay = FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::OverlayVideoToolbox.to_string()]),
+            ..Default::default()
+        };
+        let overlay = test_overlay(Some(FramePoint { x: 40, y: 20 }));
+
+        for (in_pf, expected_pf) in [
+            (PixelFormat::Nv12, PixelFormat::Nv12),
+            (PixelFormat::Yuv420p, PixelFormat::Nv12),
+            (PixelFormat::P010, PixelFormat::P010),
+            (PixelFormat::Yuv420p10le, PixelFormat::P010),
+        ] {
+            let result = vt.best_overlay(
+                &overlay,
+                &with_overlay,
+                &vt_frame_state(in_pf),
+                &VideoFilterOptions::default(),
+            );
+            assert!(
+                matches!(
+                    result.kind,
+                    OverlayKind::VideoToolbox(VideoToolboxOverlay { main_pixel_format })
+                        if main_pixel_format == expected_pf
+                ),
+                "expected VideoToolboxOverlay({expected_pf:?}) for {in_pf:?}, got {:?}",
+                result.kind
+            );
+            assert_eq!(
+                result.kind.as_arg(result.location.clone()).as_deref(),
+                Some("overlay_videotoolbox=x=40:y=20")
+            );
+            let sec = result.kind.secondary_input_state(&vt_frame_state(in_pf));
+            assert_eq!(sec.surface, FrameSurface::VideoToolbox);
+            assert_eq!(sec.pixel_format, PixelFormat::Bgra);
+        }
+
+        let centered = vt.best_overlay(
+            &test_overlay(None),
+            &with_overlay,
+            &vt_frame_state(PixelFormat::Nv12),
+            &VideoFilterOptions::default(),
+        );
+        assert_eq!(
+            centered.kind.as_arg(centered.location.clone()).as_deref(),
+            Some("overlay_videotoolbox=x=0:y=0")
+        );
+
+        let without_overlay = vt.best_overlay(
+            &overlay,
+            &FfmpegInfo::default(),
+            &vt_frame_state(PixelFormat::Nv12),
+            &VideoFilterOptions::default(),
+        );
+        assert!(matches!(without_overlay.kind, OverlayKind::Software(_)));
+    }
+
+    #[test]
+    fn overlay_secondary_uploads_bgra_without_roundtrip() {
+        use crate::filter_chain::{EncoderTarget, FilterChain, PipelineFilter};
+        use crate::hw_accel::HardwareAccel;
+
+        let ffmpeg_info = FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::OverlayVideoToolbox.to_string()]),
+            ..Default::default()
+        };
+        let initial_state = vt_frame_state(PixelFormat::Nv12);
+        let mut chain = FilterChain::new(vec![PipelineFilter::Overlay(test_overlay(Some(
+            FramePoint { x: 10, y: 20 },
+        )))]);
+        chain.evaluate(&initial_state, &ffmpeg_info);
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(HardwareAccel::VideoToolbox(video_toolbox())),
+            &VideoFilterOptions::default(),
+            &initial_state,
+            &EncoderTarget {
+                surface: FrameSurface::VideoToolbox,
+                pixel_format: Some(PixelFormat::Nv12),
+                also_accepts: Vec::new(),
+            },
+        );
+        chain.optimize();
+
+        let overlay = chain
+            .filters
+            .iter()
+            .find_map(|f| match f {
+                PipelineFilter::Overlay(o) => Some(o),
+                _ => None,
+            })
+            .expect("expected resolved overlay");
+        let sec_args: Vec<String> = overlay
+            .secondary
+            .iter()
+            .filter_map(|f| f.as_arg())
+            .collect();
+        assert_eq!(sec_args, vec!["hwupload"]);
     }
 }
