@@ -88,6 +88,8 @@ pub enum KnownVideoFilter {
     DeinterlaceVaapi,
     #[strum(serialize = "libplacebo")]
     LibPlacebo,
+    #[strum(serialize = "overlay_amf")]
+    OverlayAmf,
     #[strum(serialize = "overlay_cuda")]
     OverlayCuda,
     #[strum(serialize = "overlay_qsv")]
@@ -96,6 +98,8 @@ pub enum KnownVideoFilter {
     OverlayVaapi,
     #[strum(serialize = "overlay_videotoolbox")]
     OverlayVideoToolbox,
+    #[strum(serialize = "pad_amf")]
+    PadAmf,
     #[strum(serialize = "pad_cuda")]
     PadCuda,
     #[strum(serialize = "pad_opencl")]
