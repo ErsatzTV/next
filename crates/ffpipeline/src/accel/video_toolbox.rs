@@ -26,6 +26,18 @@ impl VideoToolbox {
     pub fn new(capabilities: VideoToolboxCapabilities) -> Self {
         Self { capabilities }
     }
+
+    fn pad_supports_format(pixel_format: &PixelFormat) -> bool {
+        matches!(
+            pixel_format,
+            PixelFormat::Nv12
+                | PixelFormat::P010
+                | PixelFormat::Yuv420p
+                | PixelFormat::Nv16
+                | PixelFormat::P210
+                | PixelFormat::P410
+        )
+    }
 }
 
 impl HwAccel for VideoToolbox {
@@ -50,7 +62,9 @@ impl HwAccel for VideoToolbox {
 
             VideoFilter::Pad(PadFilter { size, .. })
                 if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadVideoToolbox)
-                    && !current_state.pixel_format.has_alpha() =>
+                    && !current_state.pixel_format.has_alpha()
+                    && (current_state.surface != FrameSurface::VideoToolbox
+                        || Self::pad_supports_format(&current_state.pixel_format)) =>
             {
                 PadVideoToolbox { size: *size }.into()
             }
@@ -119,6 +133,10 @@ impl HwAccel for VideoToolbox {
         } else {
             None
         }
+    }
+
+    fn accepts_upload_format(&self, pixel_format: &PixelFormat) -> bool {
+        Self::pad_supports_format(pixel_format) || matches!(pixel_format, PixelFormat::Bgra)
     }
 
     fn can_convert_pixel_format(
@@ -942,5 +960,147 @@ mod tests {
             .filter_map(|f| f.as_arg())
             .collect();
         assert_eq!(sec_args, vec!["hwupload"]);
+    }
+
+    #[test]
+    fn accepts_upload_format_matches_vt_filter_support() {
+        let vt = video_toolbox();
+        for pf in [
+            PixelFormat::Nv12,
+            PixelFormat::P010,
+            PixelFormat::Yuv420p,
+            PixelFormat::Nv16,
+            PixelFormat::P210,
+            PixelFormat::P410,
+            PixelFormat::Bgra,
+        ] {
+            assert!(vt.accepts_upload_format(&pf), "expected upload for {pf:?}");
+        }
+        for pf in [
+            PixelFormat::Unknown,
+            PixelFormat::Yuv422p,
+            PixelFormat::Yuv420p10le,
+            PixelFormat::Yuv444p,
+            PixelFormat::Rgba,
+            PixelFormat::Yuva420p,
+            PixelFormat::P216,
+            PixelFormat::P416,
+        ] {
+            assert!(
+                !vt.accepts_upload_format(&pf),
+                "unexpected upload for {pf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pad_rejects_unsupported_formats_already_on_vt_surface() {
+        use crate::output_settings::ScalingMode;
+
+        let vt = video_toolbox();
+        let with_pad = FfmpegInfo {
+            video_filters: HashSet::from([KnownVideoFilter::PadVideoToolbox.to_string()]),
+            ..Default::default()
+        };
+        let pad: VideoFilter = PadFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+        }
+        .into();
+
+        for pf in [
+            PixelFormat::P216,
+            PixelFormat::P416,
+            PixelFormat::Unknown,
+            PixelFormat::Bgra,
+        ] {
+            let result = vt.best_filter(
+                &pad,
+                &with_pad,
+                &vt_frame_state(pf),
+                &VideoFilterOptions::default(),
+            );
+            assert!(
+                matches!(result, VideoFilter::Pad(_)),
+                "expected software pad for VT {pf:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_and_pad_converts_unaccepted_system_formats_before_hwupload() {
+        use crate::filter_chain::{EncoderTarget, FilterChain, PipelineFilter};
+        use crate::hw_accel::HardwareAccel;
+        use crate::output_settings::ScalingMode;
+
+        let mut ffmpeg_info = vt_ffmpeg_info(true);
+        ffmpeg_info
+            .video_filters
+            .insert(KnownVideoFilter::PadVideoToolbox.to_string());
+
+        for pf in [PixelFormat::Unknown, PixelFormat::Yuv422p] {
+            let initial_state = FrameState {
+                size: FrameSize {
+                    width: 640,
+                    height: 480,
+                },
+                surface: FrameSurface::System,
+                ..vt_frame_state(pf)
+            };
+            let scale = ScaleFilter {
+                size: Some(FrameSize {
+                    width: 1920,
+                    height: 1080,
+                }),
+                scaling_mode: ScalingMode::ScaleAndPad,
+                input_is_anamorphic: false,
+                flags: None,
+            };
+            let pad = PadFilter {
+                size: Some(FrameSize {
+                    width: 1920,
+                    height: 1080,
+                }),
+                scaling_mode: ScalingMode::ScaleAndPad,
+            };
+            let mut chain = FilterChain::new(vec![
+                PipelineFilter::Video(scale.into()),
+                PipelineFilter::Video(pad.into()),
+            ]);
+            chain.evaluate(&initial_state, &ffmpeg_info);
+            chain.resolve(
+                &ffmpeg_info,
+                &Some(HardwareAccel::VideoToolbox(video_toolbox())),
+                &VideoFilterOptions::default(),
+                &initial_state,
+                &EncoderTarget {
+                    surface: FrameSurface::VideoToolbox,
+                    pixel_format: Some(PixelFormat::Nv12),
+                    also_accepts: Vec::new(),
+                },
+            );
+            chain.optimize();
+            let args: Vec<String> = chain
+                .filters
+                .iter()
+                .filter_map(|f| match f {
+                    PipelineFilter::Video(v) => v.as_arg(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "format=nv12",
+                    "hwupload",
+                    "scale_vt=w=1440:h=1080,setsar=1",
+                    "pad_videotoolbox=1920:1080:-1:-1:color=black",
+                ],
+                "unexpected chain for {pf:?}"
+            );
+        }
     }
 }
