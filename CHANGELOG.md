@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+
+## [0.2.11] - 2026-12-11
 ### Added
 - NVIDIA: use hardware-accelerated overlay with 8-bit and 10-bit content
   - This also removes an extra format conversion from most overlay pipelines
@@ -258,7 +260,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - First versioned release; earlier builds report `0.1.0-<commit>`
 - Release notes list the config versions each build reads and the [ErsatzTV-ffmpeg](https://github.com/ErsatzTV/ErsatzTV-ffmpeg) build it ships with
 
-[Unreleased]: https://github.com/ErsatzTV/next/compare/v0.2.10...HEAD
+[Unreleased]: https://github.com/ErsatzTV/next/compare/v0.2.11...HEAD
+[0.2.11]: https://github.com/ErsatzTV/next/compare/v0.2.10...v0.2.11
 [0.2.10]: https://github.com/ErsatzTV/next/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/ErsatzTV/next/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/ErsatzTV/next/compare/v0.2.7...v0.2.8
