@@ -859,7 +859,13 @@ macro_rules! shared_tests {
         #[::tokio::test]
         #[ignore]
         async fn canvas(
-            #[values(("ffv1", "bgra"), ("ffv1", "yuva420p"), ("ffv1", "yuva444p"), ("png", "rgba"))]
+            #[values(
+                                                                        ("ffv1", "bgra"),
+                                                                        ("ffv1", "yuva420p"),
+                                                                        ("ffv1", "yuva444p"),
+                                                                        ("png", "rgba"),
+                                                                        ("qoi", "rgba")
+                                                                    )]
             source: (&'static str, &'static str),
             #[values(false, true)] positioned: bool,
         ) {

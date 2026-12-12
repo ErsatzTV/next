@@ -1107,20 +1107,37 @@ impl Pipeline {
             }
 
             let extra_input_args = if graphics_input.kind.is_canvas() {
+                let mut canvas_args =
+                    if graphics_input.probe_result.format_name.as_deref() == Some("image2pipe") {
+                        let mut pipe_args = args![
+                            "-f",
+                            "image2pipe",
+                            "-framerate",
+                            output_context.frame_rate.r_frame_rate.clone()
+                        ];
+                        if !graphics_stream.codec.is_empty() {
+                            pipe_args.extend(args!["-vcodec", graphics_stream.codec.clone()]);
+                        }
+                        pipe_args
+                    } else {
+                        ArgVec::new()
+                    };
+
                 // local canvas shouldn't restart from beginning after bursting
                 let seek = input_settings.playout_offset + graphics_input.in_point;
                 if seek > Duration::ZERO
                     && matches!(graphics_input.input_source, InputSource::Local(_))
                 {
-                    args![
+                    canvas_args.extend(args![
                         "-ss",
                         format!("{}ms", seek.as_millis()),
                         "-t",
                         format!("{}ms", duration.as_millis())
-                    ]
+                    ]);
                 } else {
-                    args!["-t", format!("{}ms", duration.as_millis())]
+                    canvas_args.extend(args!["-t", format!("{}ms", duration.as_millis())]);
                 }
+                canvas_args
             } else if graphics_stream.is_still_image() {
                 // loop the input, not in the graph: ffmpeg rebuilds the filtergraph when the main
                 // input's frames change mid-stream, and a rebuilt graph only gets new frames
@@ -3167,6 +3184,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn image2pipe_qoi_canvas_sets_format_framerate_and_codec() {
+        use crate::input::{HttpInputOptions, HttpInputSource};
+
+        let mut input = multichannel_ac3_input("main.mkv");
+        let mut graphics = canvas_input(InputSource::Http(HttpInputSource {
+            uri: "http://localhost/canvas".to_owned(),
+            options: HttpInputOptions::default(),
+        }));
+        graphics.probe_result.format_name = Some("image2pipe".to_owned());
+        if let crate::probe::ProbeResultStream::Video(video) = &mut graphics.probe_result.streams[0]
+        {
+            video.codec = "qoi".to_owned();
+            video.pix_fmt = "rgba".to_owned();
+        }
+        input.graphics_inputs.push(graphics);
+
+        let pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
+        let args = pipeline.args();
+        let canvas = args
+            .iter()
+            .position(|a| a == "http://localhost/canvas")
+            .unwrap();
+        assert_eq!(
+            args[canvas - 9..canvas]
+                .iter()
+                .map(|a| a.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "-f",
+                "image2pipe",
+                "-framerate",
+                "30000/1001",
+                "-vcodec",
+                "qoi",
+                "-t",
+                "30000ms",
+                "-i"
+            ]
+        );
+    }
+
     #[test]
     fn contextual_headers_reach_only_canvas_http_inputs() {
         use crate::input::{HttpInputOptions, HttpInputSource};

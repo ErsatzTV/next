@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - AMF:
   - Pad in hardware using `pad_amf`
   - Overlay in hardware using `overlay_amf`
+- Add support for `image2pipe` canvas graphics layers (e.g. `qoi`)
 
 ### Fixed
 - AMF: fix 10-bit output and HDR tonemapping failing with ffmpeg 9
