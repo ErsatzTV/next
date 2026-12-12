@@ -453,7 +453,12 @@ pub async fn run_canvas_test(
     };
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.mkv");
-    let canvas = dir.path().join("canvas.nut");
+    let (canvas_ext, canvas_format) = if codec == "qoi" {
+        ("qoi", "image2pipe")
+    } else {
+        ("nut", "nut")
+    };
+    let canvas = dir.path().join(format!("canvas.{canvas_ext}"));
     let canvas_source = format!(
         "color=black@0:s={}x{}:r=24,format=bgra,\
          drawbox=x={}:y={}:w=160:h=160:color=red@1:t=fill:replace=1,\
@@ -502,7 +507,7 @@ pub async fn run_canvas_test(
                 "-pix_fmt",
                 pix_fmt,
                 "-f",
-                "nut",
+                canvas_format,
             ],
         ),
     ] {
@@ -524,7 +529,10 @@ pub async fn run_canvas_test(
         );
     }
 
-    let canvas_probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, &canvas).await;
+    let mut canvas_probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, &canvas).await;
+    if canvas_format == "image2pipe" {
+        canvas_probe.format_name = Some("image2pipe".to_owned());
+    }
     let canvas_pix_fmt = canvas_probe
         .streams
         .iter()
