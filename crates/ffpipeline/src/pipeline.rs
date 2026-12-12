@@ -1107,22 +1107,21 @@ impl Pipeline {
             }
 
             let extra_input_args = if graphics_input.kind.is_canvas() {
-                let mut canvas_args = if graphics_input.probe_result.format_name.as_deref()
-                    == Some("image2pipe")
-                {
-                    let mut pipe_args = args![
-                        "-f",
-                        "image2pipe",
-                        "-framerate",
-                        output_context.frame_rate.r_frame_rate.clone()
-                    ];
-                    if !graphics_stream.codec.is_empty() {
-                        pipe_args.extend(args!["-vcodec", graphics_stream.codec.clone()]);
-                    }
-                    pipe_args
-                } else {
-                    ArgVec::new()
-                };
+                let mut canvas_args =
+                    if graphics_input.probe_result.format_name.as_deref() == Some("image2pipe") {
+                        let mut pipe_args = args![
+                            "-f",
+                            "image2pipe",
+                            "-framerate",
+                            output_context.frame_rate.r_frame_rate.clone()
+                        ];
+                        if !graphics_stream.codec.is_empty() {
+                            pipe_args.extend(args!["-vcodec", graphics_stream.codec.clone()]);
+                        }
+                        pipe_args
+                    } else {
+                        ArgVec::new()
+                    };
 
                 // local canvas shouldn't restart from beginning after bursting
                 let seek = input_settings.playout_offset + graphics_input.in_point;
