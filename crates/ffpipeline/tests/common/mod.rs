@@ -2221,7 +2221,7 @@ pub fn assert_accel_usage(
 
     let actual = args
         .iter()
-        .position(|a| *a == "-vcodec")
+        .rposition(|a| *a == "-vcodec")
         .map(|i| args[i + 1])
         .expect("no -vcodec in pipeline args");
     if accel.can_encode(&format, bit_depth) {
