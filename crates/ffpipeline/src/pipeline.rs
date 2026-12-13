@@ -819,11 +819,18 @@ impl Pipeline {
             .clone()
             .unwrap_or_else(|| video_stream.frame_rate.to_owned());
 
-        if let VideoEncoder::Encode(codec) = &mut video_encoder
-            && let Some(accel) = &final_output_settings.accel
-        {
-            let gop_options = accel.encoder_gop_options(codec, gop_frames(&frame_rate));
-            codec.options.extend(gop_options);
+        if let VideoEncoder::Encode(codec) = &mut video_encoder {
+            if !video_transcode.b_frames {
+                codec.options.extend(args!["-bf", "0"]);
+            }
+            if let Some(accel) = &final_output_settings.accel {
+                let gop_options = accel.encoder_gop_options(
+                    codec,
+                    gop_frames(&frame_rate),
+                    video_transcode.b_frames,
+                );
+                codec.options.extend(gop_options);
+            }
         }
 
         let output_context = OutputContext {
@@ -2194,6 +2201,7 @@ mod tests {
                     }),
                     scaling_mode: ScalingMode::ScaleAndPad,
                     deinterlace: true,
+                    b_frames: true,
                     filter_options: VideoFilterOptions::default(),
                 },
             },
@@ -3715,5 +3723,40 @@ mod tests {
         ));
         assert!(filter.contains("vpp_qsv="), "{filter}");
         assert!(!filter.contains("scale_qsv"), "{filter}");
+    }
+
+    #[test]
+    fn b_frames_disabled_emits_bf_zero() {
+        let default_args = Pipeline::full(
+            &FfmpegInfo::default(),
+            multichannel_ac3_input("main.mkv"),
+            stereo_output(),
+        )
+        .unwrap()
+        .args();
+        assert!(!default_args.iter().any(|a| a == "-bf"), "{default_args:?}");
+
+        let mut no_bf = stereo_output();
+        no_bf.video.transcode.b_frames = false;
+        let args = Pipeline::full(
+            &FfmpegInfo::default(),
+            multichannel_ac3_input("main.mkv"),
+            no_bf,
+        )
+        .unwrap()
+        .args();
+        assert_eq!(arg_value(&args, "-bf"), Some("0"), "{args:?}");
+
+        let mut copy = stereo_output();
+        copy.video.copy = Some(crate::output_settings::CopyPolicy::default());
+        copy.video.transcode.b_frames = false;
+        let copy_args = Pipeline::full(
+            &FfmpegInfo::default(),
+            multichannel_ac3_input("main.mkv"),
+            copy,
+        )
+        .unwrap()
+        .args();
+        assert!(!copy_args.iter().any(|a| a == "-bf"), "{copy_args:?}");
     }
 }

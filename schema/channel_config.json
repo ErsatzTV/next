@@ -1,5 +1,5 @@
 {
-  "$id": "https://ersatztv.org/channel/version/0.1.8",
+  "$id": "https://ersatztv.org/channel/version/0.1.9",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ChannelConfig",
   "description": "Settings for one channel: where its playout is, which ffmpeg to use, and the output format.\nA relative path in any of these settings is relative to the file that sets it.",
@@ -848,6 +848,11 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "b_frames": {
+          "description": "Allow B-frames when encoding. Default `true` (encoder default). Set to `false` for\ndecoders that cannot handle B-frames. Copied video keeps the source's B-frames. QSV HEVC\nstill emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices.",
+          "type": "boolean",
+          "default": true
         },
         "bit_depth": {
           "description": "Bit depth, `8` or `10`. `mpeg2video` always uses 8.",

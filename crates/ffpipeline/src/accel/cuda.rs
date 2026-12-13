@@ -200,42 +200,41 @@ impl HwAccel for Cuda {
                 preferred_surface: FrameSurface::Cuda,
                 also_accepts: &[PixelFormat::Yuv420p],
             }),
-            EncodeFormat::Hevc => {
-                let options = if self
-                    .capabilities
-                    .b_frame_ref_mode(&VideoFormat::from(*format))
-                {
-                    args!["-tag:v", "hvc1", "-b_ref_mode", "1"]
-                } else {
-                    args!["-tag:v", "hvc1", "-b_ref_mode", "0"]
-                };
-
-                Some(VideoCodec {
-                    codec_name: "hevc_nvenc",
-                    options,
-                    preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
-                    preferred_pixel_format_10bit: Some(PixelFormat::P010),
-                    preferred_surface: FrameSurface::Cuda,
-                    also_accepts: &[PixelFormat::Yuv420p],
-                })
-            }
+            EncodeFormat::Hevc => Some(VideoCodec {
+                codec_name: "hevc_nvenc",
+                options: args!["-tag:v", "hvc1"],
+                preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
+                preferred_pixel_format_10bit: Some(PixelFormat::P010),
+                preferred_surface: FrameSurface::Cuda,
+                also_accepts: &[PixelFormat::Yuv420p],
+            }),
             EncodeFormat::Mpeg2Video => None,
         }
     }
 
-    fn encoder_gop_options(&self, codec: &VideoCodec, gop_frames: u32) -> ArgVec {
+    fn encoder_gop_options(&self, codec: &VideoCodec, gop_frames: u32, b_frames: bool) -> ArgVec {
         let format = match codec.codec_name {
             "h264_nvenc" => VideoFormat::H264,
             "hevc_nvenc" => VideoFormat::Hevc,
             _ => return Vec::new(),
         };
 
-        // nvenc needs gop > bf + 1; the preset's bf is unknown but <= the device max
-        if gop_frames <= self.capabilities.max_b_frames(&format) + 1 {
-            args!["-bf", format!("{}", gop_frames.saturating_sub(2))]
-        } else {
-            Vec::new()
+        let mut options = Vec::new();
+        if format == VideoFormat::Hevc {
+            let b_ref_mode = if b_frames && self.capabilities.b_frame_ref_mode(&format) {
+                "1"
+            } else {
+                "0"
+            };
+            options.extend(args!["-b_ref_mode", b_ref_mode]);
         }
+
+        // nvenc needs gop > bf + 1; the preset's bf is unknown but <= the device max
+        if b_frames && gop_frames <= self.capabilities.max_b_frames(&format) + 1 {
+            options.extend(args!["-bf", format!("{}", gop_frames.saturating_sub(2))]);
+        }
+
+        options
     }
 
     fn format_filter(
@@ -728,9 +727,9 @@ mod tests {
         assert_eq!(hdr_decode_surface(&[]), FrameSurface::Cuda);
     }
 
-    fn gop_options(cuda: &Cuda, format: EncodeFormat, gop: u32) -> Vec<String> {
+    fn gop_options(cuda: &Cuda, format: EncodeFormat, gop: u32, b_frames: bool) -> Vec<String> {
         let codec = cuda.codec_for_format(&format, 8, None).unwrap();
-        cuda.encoder_gop_options(&codec, gop)
+        cuda.encoder_gop_options(&codec, gop, b_frames)
             .iter()
             .map(|a| a.to_string())
             .collect()
@@ -739,16 +738,43 @@ mod tests {
     #[test]
     fn gop_too_short_for_max_b_frames_limits_b_frames() {
         let cuda = cuda(4);
-        assert_eq!(gop_options(&cuda, EncodeFormat::H264, 2), ["-bf", "0"]);
-        assert_eq!(gop_options(&cuda, EncodeFormat::Hevc, 4), ["-bf", "2"]);
-        assert_eq!(gop_options(&cuda, EncodeFormat::H264, 5), ["-bf", "3"]);
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::H264, 2, true),
+            ["-bf", "0"]
+        );
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::Hevc, 4, true),
+            ["-b_ref_mode", "1", "-bf", "2"]
+        );
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::H264, 5, true),
+            ["-bf", "3"]
+        );
     }
 
     #[test]
     fn gop_with_room_for_max_b_frames_keeps_preset() {
         let cuda = cuda(4);
-        assert!(gop_options(&cuda, EncodeFormat::H264, 6).is_empty());
-        assert!(gop_options(&cuda, EncodeFormat::H264, 48).is_empty());
+        assert!(gop_options(&cuda, EncodeFormat::H264, 6, true).is_empty());
+        assert!(gop_options(&cuda, EncodeFormat::H264, 48, true).is_empty());
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::Hevc, 48, true),
+            ["-b_ref_mode", "1"]
+        );
+    }
+
+    #[test]
+    fn b_frames_disabled_disables_b_ref_mode_and_skips_gop_clamp() {
+        let cuda = cuda(4);
+        assert!(gop_options(&cuda, EncodeFormat::H264, 2, false).is_empty());
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::Hevc, 2, false),
+            ["-b_ref_mode", "0"]
+        );
+        assert_eq!(
+            gop_options(&cuda, EncodeFormat::Hevc, 48, false),
+            ["-b_ref_mode", "0"]
+        );
     }
 
     fn overlay_ffmpeg_info(options: &[&str]) -> FfmpegInfo {

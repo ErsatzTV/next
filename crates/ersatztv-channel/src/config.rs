@@ -14,7 +14,7 @@ use crate::error::{ChannelError, IoContext};
 
 pub const SUPPORTED_SCHEMA: SchemaVersion = SchemaVersion {
     breaking: 1,
-    compatible: 8,
+    compatible: 9,
 };
 pub const SCHEMA: VersionedSchema =
     VersionedSchema::new("https://ersatztv.org/channel/version/", SUPPORTED_SCHEMA);
@@ -370,6 +370,11 @@ pub struct VideoNormalizationConfig {
     /// Deinterlace interlaced sources. Progressive sources are not changed.
     #[serde(default)]
     pub deinterlace: bool,
+    /// Allow B-frames when encoding. Default `true` (encoder default). Set to `false` for
+    /// decoders that cannot handle B-frames. Copied video keeps the source's B-frames. QSV HEVC
+    /// still emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices.
+    #[serde(default = "default_b_frames")]
+    pub b_frames: bool,
     /// Options for individual ffmpeg filters. Unset options use the filter's default.
     #[serde(default)]
     pub filters: VideoFilterOptionsConfig,
@@ -1062,6 +1067,10 @@ fn default_bit_depth() -> u8 {
     8
 }
 
+fn default_b_frames() -> bool {
+    true
+}
+
 fn deserialize_bit_depth<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     match u8::deserialize(d)? {
         n @ (8 | 10) => Ok(n),
@@ -1246,6 +1255,19 @@ mod tests {
         assert_eq!(video.mode, StreamMode::Transcode);
         assert_eq!(video.format, VideoFormat::H264);
         assert_eq!(video.bit_depth, 8);
+        assert!(video.b_frames);
+    }
+
+    #[tokio::test]
+    async fn b_frames_can_be_disabled_in_overlay() {
+        let overlay = json!({
+            "version": SCHEMA.uri(),
+            "normalization": { "video": { "b_frames": false } }
+        });
+
+        let config = load(&[base(), overlay]).await.unwrap();
+
+        assert!(!config.normalization.video.b_frames);
     }
 
     #[tokio::test]
