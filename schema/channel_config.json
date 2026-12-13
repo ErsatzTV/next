@@ -850,7 +850,7 @@
           "minimum": 0
         },
         "b_frames": {
-          "description": "Allow B-frames when encoding. Default `true` (encoder default). Set to `false` for\ndecoders that cannot handle B-frames.",
+          "description": "Allow B-frames when encoding. Default `true` (encoder default). Set to `false` for\ndecoders that cannot handle B-frames. Copied video keeps the source's B-frames. QSV HEVC\nstill emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices.",
           "type": "boolean",
           "default": true
         },
