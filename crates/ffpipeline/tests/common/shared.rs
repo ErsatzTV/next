@@ -451,6 +451,17 @@ macro_rules! shared_tests {
         #[::rstest::rstest]
         #[::tokio::test]
         #[ignore]
+        async fn no_b_frames(#[values(("h264", 8), ("hevc", 8))] vf: (&'static str, u8)) {
+            $crate::common::shared::run(
+                $accel().await,
+                $crate::common::shared::no_b_frames(vf),
+            )
+            .await;
+        }
+
+        #[::rstest::rstest]
+        #[::tokio::test]
+        #[ignore]
         async fn tonemap_hdr(
             #[values(
                 "1080p_hevc_10_hdr.ts",
@@ -1202,6 +1213,12 @@ pub fn custom_frame_rate(src: &'static str, rate: &str, deinterlace: bool) -> Te
     let mut test_case = transcode(src, SIZE_1080P, ("h264", 8), AudioFormat::Aac);
     test_case.params.frame_rate = FrameRate::parse_target(rate);
     test_case.params.deinterlace = deinterlace;
+    test_case
+}
+
+pub fn no_b_frames(vf: (&str, u8)) -> TestCase {
+    let mut test_case = transcode("720p_h264.ts", SIZE_720P, vf, AudioFormat::Aac);
+    test_case.params.b_frames = false;
     test_case
 }
 

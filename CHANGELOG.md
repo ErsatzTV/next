@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 (`0.B.C`, the same rule as the [config versions](https://ersatztv.org/next-docs/configuration/versions)).
 
 ## [Unreleased]
+### Added
+- Disable B-frames with `normalization.video.b_frames: false` (channel config 0.1.9)
+  - Copied video keeps the source's B-frames
 
 ## [0.2.11] - 2026-12-11
 ### Added

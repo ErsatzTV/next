@@ -202,6 +202,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
 
     let accel = test_case.params.accel.clone();
     let deinterlace = test_case.params.deinterlace;
+    let b_frames = test_case.params.b_frames;
     let video_format = test_case.params.video_format;
     let bit_depth = test_case.params.bit_depth;
     let video_size = test_case.params.video_size;
@@ -419,6 +420,9 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     if source_is_hdr {
         assert_sdr_output(&output_probe);
         assert_no_hdr_side_data(&test_env.ffprobe, &segment).await;
+    }
+    if !video_copied && !b_frames {
+        assert_no_b_frames(&test_env.ffprobe, &segment).await;
     }
     args
 }
@@ -1087,6 +1091,35 @@ async fn format_start_time(ffprobe: &Path, path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
+async fn assert_no_b_frames(ffprobe: &Path, path: &Path) {
+    let output = ersatztv_core::process::command(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "frame=pict_type", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .await
+        .expect("failed to run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let types: Vec<&str> = std::str::from_utf8(&output.stdout)
+        .expect("ffprobe output is not utf-8")
+        .lines()
+        .map(|line| line.trim().trim_end_matches(','))
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert!(!types.is_empty(), "no video frames found in segment");
+    let b_frames = types.iter().filter(|&&t| t == "B").count();
+    assert_eq!(
+        b_frames,
+        0,
+        "expected no B-frames, found {b_frames} of {} frames",
+        types.len()
+    );
+}
+
 async fn first_frame_time(ffprobe: &Path, path: &Path, stream: &str) -> Option<f64> {
     let output = ersatztv_core::process::command(ffprobe)
         .args(["-v", "error", "-select_streams", stream])
@@ -1414,6 +1447,7 @@ pub struct TestOutputParams {
     pub video_size: Option<FrameSize>,
     pub scaling_mode: ScalingMode,
     pub deinterlace: bool,
+    pub b_frames: bool,
     pub audio_copy: Option<CopyPolicy<String>>,
     pub audio_format: AudioFormat,
     pub audio_bitrate: Option<Kbps>,
@@ -1444,6 +1478,7 @@ impl Default for TestOutputParams {
             video_size: None,
             scaling_mode: ScalingMode::ScaleAndPad,
             deinterlace: false,
+            b_frames: true,
             audio_copy: None,
             audio_format: AudioFormat::Aac,
             audio_bitrate: Some(Kbps(192)),
@@ -1486,6 +1521,7 @@ pub fn build_output(dir: &Path, params: TestOutputParams) -> OutputSettings {
                 size: params.video_size,
                 scaling_mode: params.scaling_mode,
                 deinterlace: params.deinterlace,
+                b_frames: params.b_frames,
                 filter_options: params.filter_options,
             },
         },

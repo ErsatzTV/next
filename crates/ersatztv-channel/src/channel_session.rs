@@ -1996,6 +1996,7 @@ fn stream_output_settings(
             size: video_size,
             scaling_mode: video_norm.scaling_mode.into(),
             deinterlace: video_norm.deinterlace,
+            b_frames: video_norm.b_frames,
             filter_options: video_norm.filters.clone().into(),
         },
     };

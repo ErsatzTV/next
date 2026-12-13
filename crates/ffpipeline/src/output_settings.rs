@@ -63,6 +63,7 @@ pub struct VideoTranscodeSettings {
     pub size: Option<FrameSize>,
     pub scaling_mode: ScalingMode,
     pub deinterlace: bool,
+    pub b_frames: bool,
     pub filter_options: VideoFilterOptions,
 }
 
