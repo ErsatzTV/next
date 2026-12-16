@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Disable B-frames with `normalization.video.b_frames: false` (channel config 0.1.9)
   - Copied video keeps the source's B-frames
   - QSV HEVC still emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices
+- Report missing ffmpeg encoders, decoders and filters before starting a transcode
 
 ## [0.2.11] - 2026-12-11
 ### Added

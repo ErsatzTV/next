@@ -885,7 +885,7 @@ impl ChannelSession {
 
         let mut pipeline_result =
             pipeline::generate_pipeline(&self.ffmpeg_info, input_settings, output_settings)?;
-        pipeline_result.optimize();
+        pipeline_result.optimize()?;
         crate::still_image::prescale_still_images(
             &mut pipeline_result,
             &self.still_image_cache,
@@ -2345,7 +2345,7 @@ mod tests {
         };
 
         let mut pipeline =
-            pipeline::generate_pipeline(&FfmpegInfo::default(), input, output).unwrap();
+            pipeline::generate_pipeline(&FfmpegInfo::software_defaults(), input, output).unwrap();
         assert_eq!(
             pipeline.copy_decisions(),
             &CopyDecisions {
@@ -2361,7 +2361,7 @@ mod tests {
             }
         );
 
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
         for (option, value) in [("-vcodec", "libx264"), ("-acodec", "aac")] {
             let index = args.iter().rposition(|a| a == option).expect(option);

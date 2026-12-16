@@ -14,7 +14,7 @@ use crate::copy_decision::{
     CopyDecision, CopyDecisions, VideoCopyContext, audio_copy_decision, video_copy_decision,
 };
 use crate::error::FFPipelineError;
-use crate::ffmpeg_info::FfmpegInfo;
+use crate::ffmpeg_info::{FfmpegInfo, KnownVideoFilter};
 use crate::filter_chain::{EncoderTarget, FilterChain, PipelineFilter};
 use crate::frame_rate::FrameRate;
 use crate::frame_size::{FrameSize, parse_aspect_ratio};
@@ -702,24 +702,57 @@ impl Pipeline {
             (_, AudioFormat::Ac3) => AudioCodec::Ac3,
         };
 
+        match audio_codec {
+            AudioCodec::Copy => {}
+            AudioCodec::Aac if !ffmpeg_info.has_encoder("aac") => {
+                return Err(FFPipelineError::MissingFfmpegDependency(String::from(
+                    "audio encoder 'aac'",
+                )));
+            }
+            AudioCodec::Ac3 if !ffmpeg_info.has_encoder("ac3") => {
+                return Err(FFPipelineError::MissingFfmpegDependency(String::from(
+                    "audio encoder 'ac3'",
+                )));
+            }
+            _ => {}
+        }
+
         // TODO: add target profile to config
         let mut video_encoder = match &copy_decisions.video {
             Some(CopyDecision::Copy) => VideoEncoder::Copy,
             _ => {
                 let format = video_transcode.format;
                 let bit_depth = video_transcode.bit_depth;
-                VideoEncoder::Encode(
-                    final_output_settings
-                        .accel
-                        .as_ref()
-                        .filter(|a| a.can_encode(&format, bit_depth))
-                        .and_then(|a| a.codec_for_format(&format, bit_depth, video_transcode.size))
-                        .unwrap_or_else(|| match format {
-                            EncodeFormat::H264 => VideoCodec::libx264(),
-                            EncodeFormat::Hevc => VideoCodec::libx265(),
-                            EncodeFormat::Mpeg2Video => VideoCodec::mpeg2video(),
-                        }),
-                )
+                let hw_codec = final_output_settings
+                    .accel
+                    .as_ref()
+                    .filter(|a| a.can_encode(&format, bit_depth))
+                    .and_then(|a| a.codec_for_format(&format, bit_depth, video_transcode.size))
+                    .filter(|codec| {
+                        let available = ffmpeg_info.has_encoder(codec.codec_name);
+                        if !available {
+                            log::debug!(
+                                "ffmpeg lacks hardware encoder '{}'; falling back to software",
+                                codec.codec_name
+                            );
+                        }
+                        available
+                    });
+
+                let codec = hw_codec.unwrap_or_else(|| match format {
+                    EncodeFormat::H264 => VideoCodec::libx264(),
+                    EncodeFormat::Hevc => VideoCodec::libx265(),
+                    EncodeFormat::Mpeg2Video => VideoCodec::mpeg2video(),
+                });
+
+                if !ffmpeg_info.has_encoder(codec.codec_name) {
+                    return Err(FFPipelineError::MissingFfmpegDependency(format!(
+                        "video encoder '{}'",
+                        codec.codec_name
+                    )));
+                }
+
+                VideoEncoder::Encode(codec)
             }
         };
 
@@ -785,6 +818,12 @@ impl Pipeline {
             (_, Some("arib-std-b67")) => HdrFormat::Hlg,
             _ => HdrFormat::None,
         };
+
+        if matches!(video_decoder, VideoDecoder::Software)
+            && let Some(missing) = ffmpeg_info.missing_software_video_decoder(&video_stream.codec)
+        {
+            return Err(FFPipelineError::MissingFfmpegDependency(missing));
+        }
 
         let initial_state = FrameState {
             size: FrameSize {
@@ -1428,7 +1467,7 @@ impl Pipeline {
         self.stream_start
     }
 
-    pub fn optimize(&mut self) {
+    pub fn optimize(&mut self) -> Result<(), FFPipelineError> {
         // audio copy shouldn't have bitrate etc
         if self.output_context.audio_codec == AudioCodec::Copy {
             self.output_options.retain(|o| {
@@ -1540,6 +1579,40 @@ impl Pipeline {
                 self.global_options.push(GlobalOption::InitHwDevice(args));
             }
         }
+
+        self.validate()
+    }
+
+    fn validate(&self) -> Result<(), FFPipelineError> {
+        if self.output_context.video_encoder == VideoEncoder::Copy {
+            return Ok(());
+        }
+
+        for filter in &self.filter_chain.filters {
+            match filter {
+                PipelineFilter::Video(VideoFilter::ToneMap(_)) => {
+                    for required in [KnownVideoFilter::Zscale, KnownVideoFilter::Tonemap] {
+                        if !self.ffmpeg_info.has_video_filter(&required) {
+                            return Err(FFPipelineError::MissingFfmpegDependency(format!(
+                                "video filter '{required}' for software HDR tonemapping"
+                            )));
+                        }
+                    }
+                }
+                PipelineFilter::Video(VideoFilter::Subtitles(_))
+                    if !self
+                        .ffmpeg_info
+                        .has_video_filter(&KnownVideoFilter::Subtitles) =>
+                {
+                    return Err(FFPipelineError::MissingFfmpegDependency(String::from(
+                        "video filter 'subtitles' (libass) for text subtitle burn-in",
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
     }
 
     /// With a shared demuxer, video read ahead of late audio waits in overlay_qsv or -shortest
@@ -2231,7 +2304,7 @@ mod tests {
             audio_end: Some(Duration::from_millis(audio_end_ms)),
         });
         Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             output,
         )
@@ -2292,12 +2365,12 @@ mod tests {
         output.video.copy = Some(crate::output_settings::CopyPolicy::default());
         output.audio.copy = Some(crate::output_settings::CopyPolicy::default());
         let mut pipeline = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             output,
         )
         .unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         for (option, value) in [("-vcodec", "copy"), ("-acodec", "copy")] {
@@ -2328,8 +2401,8 @@ mod tests {
         let mut output = stereo_output();
         output.video.copy = Some(crate::output_settings::CopyPolicy::default());
         output.audio.copy = Some(crate::output_settings::CopyPolicy::default());
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, output).unwrap();
-        pipeline.optimize();
+        let mut pipeline = Pipeline::full(&FfmpegInfo::software_defaults(), input, output).unwrap();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         for (option, value) in [("-vcodec", "libx264"), ("-acodec", "copy")] {
@@ -2362,8 +2435,8 @@ mod tests {
         output.video.transcode.size = None;
         output.video.transcode.filter_options.scale.flags = Some("lanczos".to_owned());
         output.video.copy = Some(crate::output_settings::CopyPolicy::default());
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, output).unwrap();
-        pipeline.optimize();
+        let mut pipeline = Pipeline::full(&FfmpegInfo::software_defaults(), input, output).unwrap();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         let filter = args
@@ -2412,8 +2485,9 @@ mod tests {
     }
 
     fn canvas_size_args(input: InputSettings) -> Vec<(String, Vec<String>)> {
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-        pipeline.optimize();
+        let mut pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        pipeline.optimize().unwrap();
         args_by_input(&pipeline.args())
             .into_iter()
             .map(|(path, args)| {
@@ -2504,7 +2578,8 @@ mod tests {
             }),
             Duration::from_millis(12_345),
         );
-        let pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
+        let pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
 
         assert_eq!(
             input_seeks(&pipeline.args()),
@@ -2523,7 +2598,8 @@ mod tests {
             }),
             Duration::from_millis(12_345),
         );
-        let pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
+        let pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
 
         assert_eq!(
             input_seeks(&pipeline.args()),
@@ -2549,7 +2625,7 @@ mod tests {
     #[test]
     fn video_only_source_uses_silence() {
         let pipeline = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             video_only_input(Duration::from_millis(12_345)),
             stereo_output(),
         )
@@ -2572,7 +2648,7 @@ mod tests {
         let mut input = video_only_input(Duration::ZERO);
         input.audio_input.stream_index = Some(1);
 
-        assert!(Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).is_ok());
+        assert!(Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).is_ok());
     }
 
     #[test]
@@ -2597,7 +2673,7 @@ mod tests {
     fn ac3_downmix_is_emitted_when_audio_shares_the_video_input() {
         let path = "/tmp/shared.mkv";
         let pipeline = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input(path),
             stereo_output(),
         )
@@ -2665,10 +2741,12 @@ mod tests {
         output.video.transcode.format = format;
         let ffmpeg_info = FfmpegInfo {
             hwaccels: [crate::ffmpeg_info::KnownHardwareAccel::Amf.to_string()].into(),
-            ..FfmpegInfo::default()
-        };
+            ..FfmpegInfo::software_defaults()
+        }
+        .with_encoder("h264_amf")
+        .with_encoder("hevc_amf");
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
         assert!(
             args.iter().any(|a| a.ends_with("_amf")),
@@ -2723,11 +2801,13 @@ mod tests {
         output.video.transcode.format = format;
         let ffmpeg_info = FfmpegInfo {
             hwaccels: [crate::ffmpeg_info::KnownHardwareAccel::VideoToolbox.to_string()].into(),
-            ..FfmpegInfo::default()
-        };
+            ..FfmpegInfo::software_defaults()
+        }
+        .with_encoder("h264_videotoolbox")
+        .with_encoder("hevc_videotoolbox");
         let mut pipeline =
             Pipeline::full(&ffmpeg_info, multichannel_ac3_input("main.mkv"), output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
         assert!(
             args.iter().any(|a| a.ends_with("_videotoolbox")),
@@ -2819,8 +2899,9 @@ mod tests {
             origin: FramePoint { x, y },
         });
         input.graphics_inputs.push(graphics);
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-        pipeline.optimize();
+        let mut pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
         let filter = args
             .windows(2)
@@ -2855,8 +2936,9 @@ mod tests {
             video.height = Some(1080);
         }
         input.graphics_inputs.push(graphics);
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-        pipeline.optimize();
+        let mut pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        pipeline.optimize().unwrap();
         let filter = pipeline
             .args()
             .windows(2)
@@ -2879,8 +2961,8 @@ mod tests {
                 },
             )));
             let mut pipeline =
-                Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-            pipeline.optimize();
+                Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+            pipeline.optimize().unwrap();
             let args = pipeline.args();
             let canvas = args.iter().position(|a| a == "canvas.nut").unwrap();
             assert_eq!(
@@ -2984,10 +3066,10 @@ mod tests {
                 .then(|| crate::ffmpeg_info::KnownVideoFilter::OverlayQsv.to_string())
                 .into_iter()
                 .collect(),
-            ..FfmpegInfo::default()
+            ..FfmpegInfo::software_defaults()
         };
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         pipeline.args()
     }
 
@@ -3160,7 +3242,8 @@ mod tests {
                 input.graphics_inputs.push(canvas_input(source.clone()));
                 let mut output = stereo_output();
                 output.frame_rate = override_rate.clone();
-                let pipeline = Pipeline::full(&FfmpegInfo::default(), input, output).unwrap();
+                let pipeline =
+                    Pipeline::full(&FfmpegInfo::software_defaults(), input, output).unwrap();
                 let args = pipeline.args();
                 let headers = args.windows(2).find(|a| a[0] == "-headers").unwrap()[1].as_ref();
                 let expected_rate = override_rate
@@ -3210,7 +3293,8 @@ mod tests {
         }
         input.graphics_inputs.push(graphics);
 
-        let pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
+        let pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
         let args = pipeline.args();
         let canvas = args
             .iter()
@@ -3267,7 +3351,8 @@ mod tests {
         input
             .graphics_inputs
             .push(canvas_input(http("http://localhost/canvas")));
-        let pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
+        let pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
         let args = pipeline.args();
         let mut inputs = 0;
         for group in args.split_inclusive(|a| a.starts_with("http://localhost/")) {
@@ -3318,10 +3403,10 @@ mod tests {
         output.frame_rate = FrameRate::parse_target("25");
         let ffmpeg_info = FfmpegInfo {
             video_filters: [crate::ffmpeg_info::KnownVideoFilter::Yadif.to_string()].into(),
-            ..Default::default()
+            ..FfmpegInfo::software_defaults()
         };
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         let filter = filter_complex(&args);
@@ -3338,12 +3423,12 @@ mod tests {
     #[test]
     fn no_target_frame_rate_keeps_source_rate() {
         let mut pipeline = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             stereo_output(),
         )
         .unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         assert!(!filter_complex(&args).contains("fps="), "{args:?}");
@@ -3358,12 +3443,12 @@ mod tests {
             output.video.copy = Some(crate::output_settings::CopyPolicy::default());
             output.frame_rate = FrameRate::parse_target(target);
             let mut pipeline = Pipeline::full(
-                &FfmpegInfo::default(),
+                &FfmpegInfo::software_defaults(),
                 multichannel_ac3_input("main.mkv"),
                 output,
             )
             .unwrap();
-            pipeline.optimize();
+            pipeline.optimize().unwrap();
             let args = pipeline.args();
 
             if copies {
@@ -3407,8 +3492,9 @@ mod tests {
             input.graphics_inputs.push(watermark);
             let mut output = stereo_output();
             output.frame_rate = target.and_then(FrameRate::parse_target);
-            let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, output).unwrap();
-            pipeline.optimize();
+            let mut pipeline =
+                Pipeline::full(&FfmpegInfo::software_defaults(), input, output).unwrap();
+            pipeline.optimize().unwrap();
             let args = pipeline.args();
 
             assert_eq!(arg_value(&args, "-framerate"), Some(expected), "{args:?}");
@@ -3447,8 +3533,9 @@ mod tests {
             video.pix_fmt = "rgba".to_owned();
         }
         input.graphics_inputs.push(watermark);
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-        pipeline.optimize();
+        let mut pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        pipeline.optimize().unwrap();
         let args = pipeline.args();
 
         let image = args.iter().position(|a| a == "watermark.png").unwrap();
@@ -3512,7 +3599,7 @@ mod tests {
         let mut output = stereo_output();
         output.accel = accel;
         let mut pipeline = Pipeline::full(ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         pipeline
     }
 
@@ -3527,7 +3614,8 @@ mod tests {
 
     #[test]
     fn still_image_bake_renders_static_filters_once() {
-        let mut pipeline = still_watermark_pipeline(50.0, None, None, &FfmpegInfo::default());
+        let mut pipeline =
+            still_watermark_pipeline(50.0, None, None, &FfmpegInfo::software_defaults());
         let bakes = pipeline.still_image_bakes();
         assert_eq!(bakes.len(), 1, "{bakes:?}");
         let bake = &bakes[0];
@@ -3584,7 +3672,7 @@ mod tests {
     #[test]
     fn still_image_bake_keeps_fades_in_the_graph() {
         let mut pipeline =
-            still_watermark_pipeline(100.0, Some(1000), None, &FfmpegInfo::default());
+            still_watermark_pipeline(100.0, Some(1000), None, &FfmpegInfo::software_defaults());
         let bake = pipeline.still_image_bakes().remove(0);
         assert!(!bake.filter.contains("fade="), "{}", bake.filter);
         assert!(bake.pixel_format.has_alpha(), "{bake:?}");
@@ -3607,7 +3695,7 @@ mod tests {
         let ffmpeg_info = FfmpegInfo {
             hwaccels: [crate::ffmpeg_info::KnownHardwareAccel::Qsv.to_string()].into(),
             video_filters: [crate::ffmpeg_info::KnownVideoFilter::OverlayQsv.to_string()].into(),
-            ..FfmpegInfo::default()
+            ..FfmpegInfo::software_defaults()
         };
         for fade_ms in [None, Some(1000)] {
             let mut pipeline =
@@ -3643,8 +3731,9 @@ mod tests {
             video.codec = "gif".to_owned();
         }
         input.graphics_inputs.push(watermark);
-        let mut pipeline = Pipeline::full(&FfmpegInfo::default(), input, stereo_output()).unwrap();
-        pipeline.optimize();
+        let mut pipeline =
+            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        pipeline.optimize().unwrap();
         assert!(pipeline.still_image_bakes().is_empty());
     }
 
@@ -3670,8 +3759,9 @@ mod tests {
         let ffmpeg_info = FfmpegInfo {
             hwaccels: [crate::ffmpeg_info::KnownHardwareAccel::Qsv.to_string()].into(),
             video_filters: [crate::ffmpeg_info::KnownVideoFilter::VppQsv.to_string()].into(),
-            ..FfmpegInfo::default()
-        };
+            ..FfmpegInfo::software_defaults()
+        }
+        .with_encoder("h264_qsv");
         let mut input = multichannel_ac3_input("main.mkv");
         if let crate::probe::ProbeResultStream::Video(video) =
             &mut input.video_input.probe_result.streams[0]
@@ -3679,7 +3769,7 @@ mod tests {
             video.sample_aspect_ratio = sample_aspect_ratio.map(str::to_owned);
         }
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         pipeline.args()
     }
 
@@ -3728,7 +3818,7 @@ mod tests {
     #[test]
     fn b_frames_disabled_emits_bf_zero() {
         let default_args = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             stereo_output(),
         )
@@ -3739,7 +3829,7 @@ mod tests {
         let mut no_bf = stereo_output();
         no_bf.video.transcode.b_frames = false;
         let args = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             no_bf,
         )
@@ -3751,12 +3841,340 @@ mod tests {
         copy.video.copy = Some(crate::output_settings::CopyPolicy::default());
         copy.video.transcode.b_frames = false;
         let copy_args = Pipeline::full(
-            &FfmpegInfo::default(),
+            &FfmpegInfo::software_defaults(),
             multichannel_ac3_input("main.mkv"),
             copy,
         )
         .unwrap()
         .args();
         assert!(!copy_args.iter().any(|a| a == "-bf"), "{copy_args:?}");
+    }
+
+    fn ffmpeg_info_with(encoders: &[&str], filters: &[KnownVideoFilter]) -> FfmpegInfo {
+        FfmpegInfo {
+            decoders: ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            encoders: encoders.iter().map(|s| (*s).to_owned()).collect(),
+            video_filters: filters.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_video_encoder_errors_on_transcode_but_preserves_copy() {
+        let info = ffmpeg_info_with(&["aac"], &[]);
+
+        let err = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), stereo_output())
+            .err()
+            .expect("missing libx264 must fail transcode");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("libx264")),
+            "{err:?}"
+        );
+
+        let mut copy = stereo_output();
+        copy.video.copy = Some(crate::output_settings::CopyPolicy::default());
+        let mut pipeline = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), copy).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(arg_value(&pipeline.args(), "-vcodec"), Some("copy"));
+    }
+
+    #[test]
+    fn missing_audio_encoder_errors_on_transcode_but_preserves_copy() {
+        let info = ffmpeg_info_with(&["libx264"], &[]);
+
+        let err = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), stereo_output())
+            .err()
+            .expect("missing aac must fail audio transcode");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("aac")),
+            "{err:?}"
+        );
+
+        let mut copy = stereo_output();
+        copy.audio.copy = Some(crate::output_settings::CopyPolicy::default());
+        let mut pipeline = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), copy).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(arg_value(&pipeline.args(), "-acodec"), Some("copy"));
+    }
+
+    #[test]
+    fn software_hdr_tonemap_requires_zscale_and_tonemap() {
+        let make_hdr_input = || {
+            let mut hdr_input = multichannel_ac3_input("hdr.mkv");
+            if let ProbeResultStream::Video(v) = &mut hdr_input.video_input.probe_result.streams[0]
+            {
+                v.pix_fmt = String::from("yuv420p10le");
+                v.color_params.color_transfer = Some(String::from("smpte2084"));
+                v.color_params.color_primaries = Some(String::from("bt2020"));
+                v.color_params.color_space = Some(String::from("bt2020nc"));
+            }
+            hdr_input
+        };
+
+        let no_tonemap = ffmpeg_info_with(&["libx264", "aac"], &[]);
+        let mut sdr = Pipeline::full(
+            &no_tonemap,
+            multichannel_ac3_input("sdr.mkv"),
+            stereo_output(),
+        )
+        .unwrap();
+        sdr.optimize().unwrap();
+
+        let only_tonemap = ffmpeg_info_with(&["libx264", "aac"], &[KnownVideoFilter::Tonemap]);
+        let mut hdr = Pipeline::full(&only_tonemap, make_hdr_input(), stereo_output()).unwrap();
+        let err = hdr
+            .optimize()
+            .expect_err("HDR tonemap without zscale must fail");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("zscale")),
+            "{err:?}"
+        );
+
+        let only_zscale = ffmpeg_info_with(&["libx264", "aac"], &[KnownVideoFilter::Zscale]);
+        let mut hdr = Pipeline::full(&only_zscale, make_hdr_input(), stereo_output()).unwrap();
+        let err = hdr
+            .optimize()
+            .expect_err("HDR tonemap without tonemap must fail");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("tonemap")),
+            "{err:?}"
+        );
+
+        let both = ffmpeg_info_with(
+            &["libx264", "aac"],
+            &[KnownVideoFilter::Zscale, KnownVideoFilter::Tonemap],
+        );
+        let mut hdr = Pipeline::full(&both, make_hdr_input(), stereo_output()).unwrap();
+        hdr.optimize().unwrap();
+    }
+
+    #[test]
+    fn text_subtitle_burn_in_requires_subtitles_filter() {
+        let make_input = || {
+            let mut input = multichannel_ac3_input("main.mkv");
+            input.subtitle_input = Some(ProbedInput {
+                input_source: InputSource::Local(LocalInputSource {
+                    path: String::from("subs.ass"),
+                }),
+                probe_result: crate::probe::ProbeResult {
+                    path: String::from("subs.ass"),
+                    format_name: Some(String::from("ass")),
+                    duration: Some(Duration::from_secs(60)),
+                    streams: vec![ProbeResultStream::Video(Box::new(ProbeResultVideoStream {
+                        stream_index: 0,
+                        codec: String::from("ass"),
+                        codec_type: CodecType::Subtitle,
+                        dv_profile: None,
+                        profile: String::new(),
+                        height: None,
+                        width: None,
+                        frame_rate: FrameRate::parse("0/0"),
+                        sample_aspect_ratio: None,
+                        display_aspect_ratio: None,
+                        pix_fmt: String::new(),
+                        color_params: Default::default(),
+                        field_order: None,
+                        rotation: None,
+                    }))],
+                },
+                in_point: Duration::ZERO,
+                out_point: Duration::from_secs(60),
+                stream_index: Some(0),
+            });
+            input
+        };
+        let make_output = || {
+            let mut output = stereo_output();
+            output.subtitle_mode = SubtitleMode::Burn;
+            output
+        };
+
+        let without_subtitles = ffmpeg_info_with(&["libx264", "aac"], &[]);
+        let mut pipeline = Pipeline::full(&without_subtitles, make_input(), make_output()).unwrap();
+        let err = pipeline
+            .optimize()
+            .expect_err("text subtitle burn-in without subtitles filter must fail");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("subtitles")),
+            "{err:?}"
+        );
+
+        let with_subtitles = ffmpeg_info_with(&["libx264", "aac"], &[KnownVideoFilter::Subtitles]);
+        let mut pipeline = Pipeline::full(&with_subtitles, make_input(), make_output()).unwrap();
+        pipeline.optimize().unwrap();
+    }
+
+    #[test]
+    fn missing_software_decoder_errors_on_transcode_but_preserves_copy() {
+        let mut info = ffmpeg_info_with(&["libx264", "aac"], &[]);
+        info.decoders.remove("h264");
+
+        let err = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), stereo_output())
+            .err()
+            .expect("missing h264 decoder must fail transcode");
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref msg) if msg.contains("h264")),
+            "{err:?}"
+        );
+
+        let mut copy = stereo_output();
+        copy.video.copy = Some(crate::output_settings::CopyPolicy::default());
+        let mut pipeline = Pipeline::full(&info, multichannel_ac3_input("main.mkv"), copy).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(arg_value(&pipeline.args(), "-vcodec"), Some("copy"));
+    }
+
+    #[test]
+    fn av1_software_decoder_requires_libdav1d_or_libaom() {
+        let av1_input = || {
+            let mut input = multichannel_ac3_input("av1.mkv");
+            if let ProbeResultStream::Video(v) = &mut input.video_input.probe_result.streams[0] {
+                v.codec = String::from("av1");
+            }
+            input
+        };
+
+        let native_only = ffmpeg_info_with(&["libx264", "aac"], &[]);
+        assert!(native_only.has_decoder("av1"));
+        assert!(!native_only.has_decoder("libdav1d"));
+        assert!(!native_only.has_decoder("libaom-av1"));
+        let err = Pipeline::full(&native_only, av1_input(), stereo_output())
+            .err()
+            .expect("native av1 alone must fail software transcode");
+        assert!(
+            matches!(
+                err,
+                FFPipelineError::MissingFfmpegDependency(ref msg)
+                    if msg.contains("libdav1d") && msg.contains("libaom-av1")
+            ),
+            "{err:?}"
+        );
+
+        let mut copy = stereo_output();
+        copy.video.copy = Some(crate::output_settings::CopyPolicy {
+            formats: vec![VideoFormat::Av1],
+        });
+        let mut pipeline = Pipeline::full(&native_only, av1_input(), copy).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(arg_value(&pipeline.args(), "-vcodec"), Some("copy"));
+
+        for sw_decoder in ["libdav1d", "libaom-av1"] {
+            let mut info = ffmpeg_info_with(&["libx264", "aac"], &[]);
+            info.decoders.remove("av1");
+            info.decoders.insert(String::from(sw_decoder));
+            let mut pipeline = Pipeline::full(&info, av1_input(), stereo_output()).unwrap();
+            pipeline.optimize().unwrap();
+            assert_eq!(arg_value(&pipeline.args(), "-vcodec"), Some("libx264"));
+        }
+
+        let mut hw_info = native_only;
+        hw_info.hwaccels.insert(String::from("qsv"));
+        hw_info.capabilities = crate::ffmpeg_info::FfmpegCapabilities::all();
+        let mut accel = qsv_with_runtime((2, 17));
+        if let HardwareAccel::Qsv(qsv) = &mut accel {
+            qsv.capabilities
+                .supported_decoders
+                .insert(VideoFormat::Av1, vec![8]);
+        }
+        let mut hw_output = stereo_output();
+        hw_output.accel = Some(accel);
+        let mut pipeline = Pipeline::full(&hw_info, av1_input(), hw_output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-hwaccel"), Some("qsv"));
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+    }
+
+    #[test]
+    fn missing_hardware_encoder_falls_back_to_software() {
+        let mut info = ffmpeg_info_with(&["libx264", "aac"], &[]);
+        info.hwaccels.insert(String::from("qsv"));
+
+        let mut output = stereo_output();
+        let mut qsv_caps = crate::capabilities::qsv::QsvCapabilities {
+            supported_decoders: Default::default(),
+            supported_encoders: Default::default(),
+            upload_formats: Default::default(),
+            convert_pairs: Default::default(),
+            vpp_filters: Default::default(),
+            rotation_formats: Default::default(),
+            composite_pairs: Default::default(),
+            runtime_api: Some((2, 17)),
+        };
+        qsv_caps
+            .supported_encoders
+            .insert(VideoFormat::H264, vec![8]);
+        output.accel = Some(HardwareAccel::Qsv(crate::accel::qsv::Qsv {
+            capabilities: qsv_caps.clone(),
+        }));
+
+        let mut pipeline =
+            Pipeline::full(&info, multichannel_ac3_input("main.mkv"), output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+        assert!(!args.iter().any(|a| a == "-hwaccel"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-init_hw_device"), "{args:?}");
+        assert!(!filter_complex(&args).contains("hwdownload"), "{args:?}");
+
+        info.capabilities = crate::ffmpeg_info::FfmpegCapabilities::all();
+        qsv_caps
+            .supported_decoders
+            .insert(VideoFormat::H264, vec![8]);
+        let mut hw_decode_output = stereo_output();
+        hw_decode_output.accel = Some(HardwareAccel::Qsv(crate::accel::qsv::Qsv {
+            capabilities: qsv_caps,
+        }));
+        let mut pipeline =
+            Pipeline::full(&info, multichannel_ac3_input("main.mkv"), hw_decode_output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+        assert_eq!(arg_value(&args, "-hwaccel"), Some("qsv"));
+        assert!(filter_complex(&args).contains("hwdownload"), "{args:?}");
+    }
+
+    #[test]
+    fn pinned_profile_does_not_supply_missing_features() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+
+        let mut pinned_missing_hw_enc =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::all());
+        pinned_missing_hw_enc
+            .hwaccels
+            .insert(crate::ffmpeg_info::KnownHardwareAccel::Amf.to_string());
+
+        let mut pipeline = Pipeline::full(
+            &pinned_missing_hw_enc,
+            multichannel_ac3_input("main.mkv"),
+            OutputSettings {
+                accel: Some(amf_encoder_only()),
+                ..stereo_output()
+            },
+        )
+        .unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(arg_value(&pipeline.args(), "-vcodec"), Some("libx264"));
+
+        let mut pinned_missing_all_h264 = pinned_missing_hw_enc;
+        pinned_missing_all_h264.encoders.remove("libx264");
+        let err = match Pipeline::full(
+            &pinned_missing_all_h264,
+            multichannel_ac3_input("main.mkv"),
+            OutputSettings {
+                accel: Some(amf_encoder_only()),
+                ..stereo_output()
+            },
+        ) {
+            Ok(_) => panic!("missing both h264_amf and libx264 must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, FFPipelineError::MissingFfmpegDependency(ref m) if m.contains("libx264")),
+            "{err:?}"
+        );
     }
 }
