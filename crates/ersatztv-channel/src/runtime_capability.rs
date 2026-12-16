@@ -162,7 +162,7 @@ pub async fn probe(config: &ChannelConfig) -> Result<RuntimeCapability, ChannelE
     Ok(RuntimeCapability {
         ffmpeg: FfmpegRuntime {
             path: ffmpeg_path.display().to_string(),
-            version: ffmpeg_version(ffmpeg_path).await,
+            version: ffmpeg_info.version().map(String::from),
             hwaccels,
         },
         accels,
@@ -503,26 +503,6 @@ fn typical_profile(codec: &str, pixel_format: &PixelFormat) -> &'static str {
         ("av1", Sampling::Yuv444, 8 | 10) => "high",
         (_, _, _) => "professional",
     }
-}
-
-async fn ffmpeg_version(path: &Path) -> Option<String> {
-    let output = tokio::time::timeout(
-        FFMPEG_TIMEOUT,
-        ersatztv_core::process::command(path)
-            .arg("-version")
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    // "ffmpeg version <version> Copyright ..."
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()?
-        .strip_prefix("ffmpeg version ")?
-        .split_whitespace()
-        .next()
-        .map(String::from)
 }
 
 fn enum_name<T: Serialize>(value: &T) -> String {
