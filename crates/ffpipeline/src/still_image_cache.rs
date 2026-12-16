@@ -99,11 +99,10 @@ impl StillImageCache {
                 "-pix_fmt".to_owned(),
                 bake.pixel_format.as_arg().to_owned(),
             ])
-            // raw has no range tag; the graph converts a full-range (jpeg) frame to tv before the
-            // overlay, so do the same here
+            // raw has no range tag; match the range the graph negotiates before the overlay
             .args(
                 (bake.pixel_format.sampling() != Sampling::Rgb)
-                    .then_some(["-color_range", "tv"])
+                    .then_some(["-color_range", if bake.full_range { "pc" } else { "tv" }])
                     .into_iter()
                     .flatten(),
             )
@@ -171,7 +170,7 @@ impl StillImageCache {
 }
 
 // bump when the render command changes what a key produces
-const KEY_VERSION: u8 = 1;
+const KEY_VERSION: u8 = 2;
 
 fn file_name(source: &[u8], bake: &StillImageBake) -> String {
     let mut hasher = DefaultHasher::new();
@@ -181,6 +180,7 @@ fn file_name(source: &[u8], bake: &StillImageBake) -> String {
     bake.filter.hash(&mut hasher);
     bake.pixel_format.as_arg().hash(&mut hasher);
     (bake.size.width, bake.size.height).hash(&mut hasher);
+    bake.full_range.hash(&mut hasher);
     format!(
         "{:016x}_{}x{}_{}.{RAW_EXTENSION}",
         hasher.finish(),
@@ -218,6 +218,7 @@ mod tests {
                 width: 192,
                 height: 108,
             },
+            full_range: false,
         }
     }
 
@@ -231,6 +232,9 @@ mod tests {
             a,
             file_name(b"one", &bake("colorchannelmixer=aa=0.5,scale=192:108"))
         );
+        let mut full = bake("scale=192:108");
+        full.full_range = true;
+        assert_ne!(a, file_name(b"one", &full));
     }
 
     #[tokio::test]

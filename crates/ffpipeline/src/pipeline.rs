@@ -615,6 +615,7 @@ pub struct StillImageBake {
     pub filter: String,
     pub pixel_format: PixelFormat,
     pub size: FrameSize,
+    pub full_range: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -905,6 +906,12 @@ impl Pipeline {
                 surface: video_encoder.preferred_surface(),
                 pixel_format: video_encoder.preferred_pixel_format(video_transcode.bit_depth),
                 also_accepts: video_encoder.also_accepts(video_transcode.bit_depth),
+                limited_range: match (&video_encoder, &final_output_settings.accel) {
+                    (VideoEncoder::Encode(codec), Some(accel)) => {
+                        accel.encoder_requires_limited_range(codec)
+                    }
+                    _ => false,
+                },
             },
         };
 
@@ -1842,6 +1849,7 @@ impl Pipeline {
             },
             pixel_format: state.pixel_format,
             size: state.size,
+            full_range: state.color.is_full_range(),
         })
     }
 
@@ -1876,7 +1884,8 @@ impl Pipeline {
                 *index = 0;
                 *input_path = path.to_owned();
                 if bake.pixel_format.sampling() != Sampling::Rgb {
-                    extra_input_args.extend(args!["-color_range", "tv"]);
+                    let range = if bake.full_range { "pc" } else { "tv" };
+                    extra_input_args.extend(args!["-color_range", range]);
                 }
                 extra_input_args.extend(args![
                     "-f",

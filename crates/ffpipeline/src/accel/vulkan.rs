@@ -334,6 +334,7 @@ impl OverlayKindOp for VulkanOverlay {
     fn apply_to(&self, state: &mut FrameState) {
         state.surface = FrameSurface::Vulkan;
         state.pixel_format = self.format;
+        state.color.set_full_range(false);
         state.set_square_pixels();
     }
 

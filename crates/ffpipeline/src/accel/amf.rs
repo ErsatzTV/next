@@ -834,6 +834,7 @@ mod tests {
                 surface: FrameSurface::Amf,
                 pixel_format: Some(encoder_pixel_format),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain

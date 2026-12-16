@@ -53,7 +53,7 @@ pub enum VideoFilter {
     StillImageBoundary(StillImageBoundaryFilter),
     Fps(FpsFilter),
     Format(FormatFilter),
-    LimitedRange(LimitedRangeFilter),
+    ColorRange(ColorRangeFilter),
     NormalizeChroma(NormalizeChromaFilter),
     ToneMap(ToneMapFilter),
     Deinterlace(DeinterlaceFilter),
@@ -412,24 +412,29 @@ impl VideoFilterOp for FormatFilter {
     }
 }
 
-/// Overlay uses one range for both inputs, so a full-range secondary (JPEG) would expand a
-/// main that is converted before the overlay.
+/// Overlay uses one range for both inputs: a full-range secondary (JPEG) expands a main
+/// converted before the overlay, and YUV hardware overlays fail on a range mismatch.
 #[derive(Debug, Clone)]
-pub struct LimitedRangeFilter;
+pub struct ColorRangeFilter {
+    pub full_range: bool,
+}
 
-impl VideoFilterOp for LimitedRangeFilter {
+impl VideoFilterOp for ColorRangeFilter {
     fn evaluate(&self, _state: &FrameState, _ffmpeg_info: &FfmpegInfo) -> Option<VideoFilter> {
         Some(self.clone().into())
     }
 
-    fn apply_to(&self, _state: &mut FrameState) {}
+    fn apply_to(&self, state: &mut FrameState) {
+        state.color.set_full_range(self.full_range);
+    }
 
     fn required_surface(&self) -> Option<FrameSurface> {
         Some(FrameSurface::System)
     }
 
     fn as_arg(&self) -> Option<String> {
-        Some(String::from("format=color_ranges=tv"))
+        let range = if self.full_range { "pc" } else { "tv" };
+        Some(format!("format=color_ranges={range}"))
     }
 }
 

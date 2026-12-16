@@ -218,6 +218,11 @@ impl HwAccel for VideoToolbox {
         })
     }
 
+    // VT encoders tag full-range samples as limited (crushed blacks, clipped highlights)
+    fn encoder_requires_limited_range(&self, codec: &VideoCodec) -> bool {
+        codec.codec_name.ends_with("_videotoolbox")
+    }
+
     fn init_hw_device(&self, _surfaces: &SurfaceSet) -> ArgVec {
         args!["-init_hw_device", "videotoolbox"]
     }
@@ -232,6 +237,21 @@ impl HwAccel for VideoToolbox {
         video_stream: &ProbeResultVideoStream,
     ) -> Option<HwDecoder> {
         if !self.can_decode_stream(video_stream) {
+            return None;
+        }
+
+        // the encoder needs limited range, which only a software filter can convert to; HDR is
+        // tonemapped to limited range anyway
+        let is_hdr = video_stream.dv_profile == Some(5) || video_stream.color_params.is_hdr();
+        if !is_hdr
+            && video_stream
+                .color_params
+                .color_range
+                .as_deref()
+                .map(str::trim)
+                == Some("pc")
+        {
+            log::debug!("falling back from VideoToolbox decode to software for full-range stream");
             return None;
         }
 
@@ -588,6 +608,7 @@ mod tests {
                 surface: FrameSurface::VideoToolbox,
                 pixel_format: Some(PixelFormat::P010),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.optimize();
@@ -942,6 +963,7 @@ mod tests {
                 surface: FrameSurface::VideoToolbox,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.optimize();
@@ -1080,6 +1102,7 @@ mod tests {
                     surface: FrameSurface::VideoToolbox,
                     pixel_format: Some(PixelFormat::Nv12),
                     also_accepts: Vec::new(),
+                    limited_range: false,
                 },
             );
             chain.optimize();
@@ -1102,5 +1125,121 @@ mod tests {
                 "unexpected chain for {pf:?}"
             );
         }
+    }
+
+    fn vt_range_chain(full_range: bool, limited_range: bool, filters: bool) -> Vec<String> {
+        use crate::filter_chain::{EncoderTarget, FilterChain, PipelineFilter};
+        use crate::hw_accel::HardwareAccel;
+
+        let ffmpeg_info = vt_ffmpeg_info(true);
+        let mut initial_state = FrameState {
+            surface: FrameSurface::System,
+            ..vt_frame_state(PixelFormat::Yuv420p)
+        };
+        initial_state.color.set_full_range(full_range);
+        let scale = ScaleFilter {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            scaling_mode: crate::output_settings::ScalingMode::Stretch,
+            input_is_anamorphic: false,
+            flags: None,
+        };
+        let mut chain = FilterChain::new(if filters {
+            vec![PipelineFilter::Video(scale.into())]
+        } else {
+            Vec::new()
+        });
+        chain.evaluate(&initial_state, &ffmpeg_info);
+        chain.resolve(
+            &ffmpeg_info,
+            &Some(HardwareAccel::VideoToolbox(video_toolbox())),
+            &VideoFilterOptions::default(),
+            &initial_state,
+            &EncoderTarget {
+                surface: FrameSurface::VideoToolbox,
+                pixel_format: Some(PixelFormat::Nv12),
+                also_accepts: Vec::new(),
+                limited_range,
+            },
+        );
+        chain.optimize();
+        chain
+            .filters
+            .iter()
+            .filter_map(|f| match f {
+                PipelineFilter::Video(v) => v.as_arg(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vt_encoder_gets_limited_range_from_full_range_main() {
+        for filters in [true, false] {
+            let args = vt_range_chain(true, true, filters);
+            let pin = args.iter().position(|a| a == "format=color_ranges=tv");
+            let upload = args.iter().position(|a| a.ends_with("hwupload"));
+            assert!(
+                pin.is_some() && upload.is_some() && pin < upload,
+                "filters={filters}: {args:?}"
+            );
+            assert_eq!(
+                args.iter().filter(|a| a.contains("color_ranges")).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn limited_range_main_or_other_encoder_is_not_pinned() {
+        for (full_range, limited_range) in [(false, true), (true, false)] {
+            let args = vt_range_chain(full_range, limited_range, true);
+            assert!(
+                !args.iter().any(|a| a.contains("color_ranges")),
+                "full_range={full_range} limited_range={limited_range}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_vt_encoders_require_limited_range() {
+        let vt = video_toolbox();
+        let codec = |codec_name| VideoCodec {
+            codec_name,
+            options: Vec::new(),
+            preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
+            preferred_pixel_format_10bit: None,
+            preferred_surface: FrameSurface::VideoToolbox,
+            also_accepts: &[],
+        };
+        assert!(vt.encoder_requires_limited_range(&codec("h264_videotoolbox")));
+        assert!(vt.encoder_requires_limited_range(&codec("hevc_videotoolbox")));
+        assert!(!vt.encoder_requires_limited_range(&codec("libx264")));
+    }
+
+    #[test]
+    fn full_range_stream_decodes_in_software() {
+        let vt = video_toolbox();
+        let mut stream = video_stream("h264", "progressive");
+        stream.color_params.color_range = Some(String::from("pc"));
+        assert!(vt.make_decoder(&FfmpegInfo::default(), &stream).is_none());
+        stream.color_params.color_range = Some(String::from("tv"));
+        assert!(vt.make_decoder(&FfmpegInfo::default(), &stream).is_some());
+    }
+
+    #[test]
+    fn full_range_hdr_stream_keeps_hardware_decode() {
+        let vt = video_toolbox();
+        let mut dv5 = video_stream("h264", "progressive");
+        dv5.color_params.color_range = Some(String::from("pc"));
+        dv5.dv_profile = Some(5);
+        assert!(vt.make_decoder(&FfmpegInfo::default(), &dv5).is_some());
+
+        let mut pq = video_stream("h264", "progressive");
+        pq.color_params.color_range = Some(String::from("pc"));
+        pq.color_params.color_transfer = Some(String::from("smpte2084"));
+        assert!(vt.make_decoder(&FfmpegInfo::default(), &pq).is_some());
     }
 }
