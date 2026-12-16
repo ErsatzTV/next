@@ -372,7 +372,8 @@ pub struct VideoNormalizationConfig {
     pub deinterlace: bool,
     /// Allow B-frames when encoding. Default `true` (encoder default). Set to `false` for
     /// decoders that cannot handle B-frames. Copied video keeps the source's B-frames. QSV HEVC
-    /// still emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices.
+    /// and Intel VAAPI HEVC still emit low-delay B-slices (no reordering); use H.264 for decoders
+    /// that reject B-slices.
     #[serde(default = "default_b_frames")]
     pub b_frames: bool,
     /// Options for individual ffmpeg filters. Unset options use the filter's default.

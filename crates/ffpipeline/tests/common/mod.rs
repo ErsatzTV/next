@@ -1129,10 +1129,10 @@ async fn format_start_time(ffprobe: &Path, path: &Path) -> f64 {
 }
 
 async fn assert_no_b_frames(ffprobe: &Path, path: &Path, encoder: &str) {
-    // vpl-gpu-rt disables P-slices outside low-power mode (PSliceSupport = false), so hevc_qsv
-    // emits low-delay GPB B-slices even with -bf 0 (which also sets has_b_frames=1 in ffprobe);
-    // check monotonic packet pts in decode order (no reordering) instead.
-    if encoder == "hevc_qsv" {
+    // vpl-gpu-rt disables P-slices outside low-power (PSliceSupport = false) and iHD reports no
+    // HEVC P-frames, so hevc_qsv/hevc_vaapi emit low-delay B-slices even with -bf 0
+    // (has_b_frames=1); check pts is monotonic in decode order.
+    if matches!(encoder, "hevc_qsv" | "hevc_vaapi") {
         let pkt_out = ersatztv_core::process::command(ffprobe)
             .args(["-v", "error", "-select_streams", "v:0"])
             .args(["-show_entries", "packet=pts", "-of", "csv=p=0"])
