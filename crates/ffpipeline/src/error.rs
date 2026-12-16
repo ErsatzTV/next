@@ -6,6 +6,8 @@ pub enum FFPipelineError {
     GraphicsStreamNotFound(usize),
     #[error("error detecting ffmpeg capabilities: {0}")]
     FfmpegCapabilitiesError(String),
+    #[error("ffmpeg is missing required {0}")]
+    MissingFfmpegDependency(String),
     #[error("ffprobe failed")]
     ProbeFailed,
     #[error("failed to parse ffprobe output")]

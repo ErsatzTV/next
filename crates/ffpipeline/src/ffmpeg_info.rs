@@ -34,6 +34,12 @@ static KNOWN_DECODERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .collect::<Vec<&str>>()
 });
 
+static KNOWN_ENCODERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    KnownEncoder::iter()
+        .map(|x| x.into())
+        .collect::<Vec<&str>>()
+});
+
 static KNOWN_FILTERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     KnownVideoFilter::iter()
         .map(|x| x.into())
@@ -132,6 +138,10 @@ pub enum KnownVideoFilter {
     ScaleVt,
     #[strum(serialize = "scale_vulkan")]
     ScaleVulkan,
+    #[strum(serialize = "subtitles")]
+    Subtitles,
+    #[strum(serialize = "tonemap")]
+    Tonemap,
     #[strum(serialize = "tonemap_opencl")]
     TonemapOpencl,
     #[strum(serialize = "tonemap_vaapi")]
@@ -154,18 +164,84 @@ pub enum KnownVideoFilter {
     YadifCuda,
     #[strum(serialize = "yadif_videotoolbox")]
     YadifVideoToolbox,
+    #[strum(serialize = "zscale")]
+    Zscale,
 }
 
 #[derive(Display, EnumIter, IntoStaticStr, Debug, PartialEq)]
 pub enum KnownDecoders {
+    #[strum(serialize = "av1")]
+    Av1,
     #[strum(serialize = "av1_amf")]
     Av1Amf,
+    #[strum(serialize = "h264")]
+    H264,
     #[strum(serialize = "h264_amf")]
     H264Amf,
+    #[strum(serialize = "hevc")]
+    Hevc,
     #[strum(serialize = "hevc_amf")]
     HevcAmf,
+    #[strum(serialize = "libaom-av1")]
+    LibaomAv1,
+    #[strum(serialize = "libdav1d")]
+    Libdav1d,
+    #[strum(serialize = "mpeg2video")]
+    Mpeg2Video,
+    #[strum(serialize = "vc1")]
+    Vc1,
+    #[strum(serialize = "vp8")]
+    Vp8,
+    #[strum(serialize = "vp9")]
+    Vp9,
     #[strum(serialize = "vp9_amf")]
     Vp9Amf,
+}
+
+#[derive(Display, EnumIter, IntoStaticStr, Debug, PartialEq)]
+pub enum KnownEncoder {
+    #[strum(serialize = "aac")]
+    Aac,
+    #[strum(serialize = "ac3")]
+    Ac3,
+    #[strum(serialize = "h264_amf")]
+    H264Amf,
+    #[strum(serialize = "h264_nvenc")]
+    H264Nvenc,
+    #[strum(serialize = "h264_qsv")]
+    H264Qsv,
+    #[strum(serialize = "h264_rkmpp")]
+    H264Rkmpp,
+    #[strum(serialize = "h264_vaapi")]
+    H264Vaapi,
+    #[strum(serialize = "h264_videotoolbox")]
+    H264VideoToolbox,
+    #[strum(serialize = "h264_vulkan")]
+    H264Vulkan,
+    #[strum(serialize = "hevc_amf")]
+    HevcAmf,
+    #[strum(serialize = "hevc_nvenc")]
+    HevcNvenc,
+    #[strum(serialize = "hevc_qsv")]
+    HevcQsv,
+    #[strum(serialize = "hevc_rkmpp")]
+    HevcRkmpp,
+    #[strum(serialize = "hevc_vaapi")]
+    HevcVaapi,
+    #[strum(serialize = "hevc_videotoolbox")]
+    HevcVideoToolbox,
+    #[strum(serialize = "hevc_vulkan")]
+    HevcVulkan,
+    #[strum(serialize = "libx264")]
+    Libx264,
+    #[strum(serialize = "libx265")]
+    Libx265,
+    #[strum(serialize = "mpeg2_qsv")]
+    Mpeg2Qsv,
+    #[strum(serialize = "mpeg2_vaapi")]
+    Mpeg2Vaapi,
+    #[strum(serialize = "mpeg2video")]
+    Mpeg2Video,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -367,6 +443,7 @@ pub struct FfmpegInfo {
     pub(crate) capabilities: FfmpegCapabilities,
     pub(crate) hwaccels: HashSet<String>,
     pub(crate) decoders: HashSet<String>,
+    pub(crate) encoders: HashSet<String>,
     pub(crate) video_filters: HashSet<String>,
     pub(crate) preferred_filters: HashMap<String, usize>,
     pub(crate) video_filter_options: HashMap<String, HashSet<String>>,
@@ -402,17 +479,59 @@ impl FfmpegInfo {
         .await
     }
 
+    /// For tests without a real ffmpeg binary.
+    pub fn software_defaults() -> Self {
+        Self {
+            decoders: [
+                KnownDecoders::Av1,
+                KnownDecoders::H264,
+                KnownDecoders::Hevc,
+                KnownDecoders::Libdav1d,
+                KnownDecoders::Mpeg2Video,
+                KnownDecoders::Vc1,
+                KnownDecoders::Vp8,
+                KnownDecoders::Vp9,
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+            encoders: [
+                KnownEncoder::Aac,
+                KnownEncoder::Ac3,
+                KnownEncoder::Libx264,
+                KnownEncoder::Libx265,
+                KnownEncoder::Mpeg2Video,
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+            video_filters: [
+                KnownVideoFilter::Bwdif,
+                KnownVideoFilter::Subtitles,
+                KnownVideoFilter::Tonemap,
+                KnownVideoFilter::W3fdif,
+                KnownVideoFilter::Yadif,
+                KnownVideoFilter::Zscale,
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+            ..Default::default()
+        }
+    }
+
     async fn load_with_option_probes(
         path: &Path,
         disabled_filters: &[String],
         preferred_filters: &[String],
         option_probed_filters: &[KnownVideoFilter],
     ) -> Result<FfmpegInfo, FFPipelineError> {
-        let (version, reported_capabilities, hwaccels, decoders, video_filters) = tokio::try_join!(
+        let (version, reported_capabilities, hwaccels, decoders, encoders, video_filters) = tokio::try_join!(
             Self::load_version(path),
             Self::load_etv_capabilities(path),
             Self::load_hw_accels(path),
             Self::load_decoders(path),
+            Self::load_encoders(path),
             Self::load_video_filters(path, disabled_filters),
         )?;
         let capabilities = FfmpegCapabilities::resolve(reported_capabilities, version.as_deref());
@@ -441,6 +560,7 @@ impl FfmpegInfo {
             capabilities,
             hwaccels,
             decoders,
+            encoders,
             video_filters,
             preferred_filters: preferred,
             video_filter_options,
@@ -465,6 +585,11 @@ impl FfmpegInfo {
         self
     }
 
+    pub fn with_encoder(mut self, encoder: impl Into<String>) -> Self {
+        self.encoders.insert(encoder.into());
+        self
+    }
+
     pub fn hw_accels(&self) -> Vec<String> {
         let mut hwaccels: Vec<String> = self.hwaccels.iter().cloned().collect();
         hwaccels.sort();
@@ -478,6 +603,23 @@ impl FfmpegInfo {
 
     pub fn has_decoder(&self, decoder: &str) -> bool {
         self.decoders.contains(decoder)
+    }
+
+    pub fn has_encoder(&self, encoder: &str) -> bool {
+        self.encoders.contains(encoder)
+    }
+
+    pub(crate) fn missing_software_video_decoder(&self, codec: &str) -> Option<String> {
+        match codec {
+            // native `av1` decodes only via hwaccel (av1dec.c returns ENOSYS in software)
+            "av1" if !(self.has_decoder("libdav1d") || self.has_decoder("libaom-av1")) => Some(
+                String::from("software AV1 video decoder ('libdav1d' or 'libaom-av1')"),
+            ),
+            "h264" | "hevc" | "mpeg2video" | "vc1" | "vp8" | "vp9" if !self.has_decoder(codec) => {
+                Some(format!("video decoder '{codec}'"))
+            }
+            _ => None,
+        }
     }
 
     pub fn has_video_filter(&self, filter: &KnownVideoFilter) -> bool {
@@ -694,6 +836,28 @@ impl FfmpegInfo {
             .collect()
     }
 
+    async fn load_encoders(path: &Path) -> Result<HashSet<String>, FFPipelineError> {
+        let stdout = Self::run_probe(path, &["-hide_banner", "-encoders"], "encoders").await?;
+        Ok(Self::parse_encoders(&stdout))
+    }
+
+    /// Entries look like ` V....D libx264 ...` or ` A....D aac ...`.
+    fn parse_encoders(listing: &str) -> HashSet<String> {
+        listing
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("------"))
+            .skip(1)
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let flags = parts.next()?;
+                let name = parts.next()?;
+                ((flags.starts_with('V') || flags.starts_with('A'))
+                    && KNOWN_ENCODERS.contains(&name))
+                .then(|| name.to_owned())
+            })
+            .collect()
+    }
+
     async fn load_video_filter_options(
         path: &Path,
         filter: &str,
@@ -860,11 +1024,17 @@ vpp_qsv AVOptions:
         let listing = "Decoders:\n V..... = Video\n A..... = Audio\n ------\n \
                        V....D h264                 H.264\n \
                        V..... h264_amf             H264 AMD AMF video decoder (codec h264)\n \
+                       V....D av1                  Alliance for Open Media AV1\n \
+                       V..... libdav1d             dav1d AV1 decoder by VideoLAN (codec av1)\n \
+                       V....D libaom-av1           libaom AV1 (codec av1)\n \
                        V..... mpeg2_amf            MPEG2VIDEO AMD AMF video decoder (codec mpeg2video)\n \
                        A....D aac                  AAC (Advanced Audio Coding)\n \
                        S..... dvdsub               DVD subtitles\n";
         let decoders = FfmpegInfo::parse_decoders(listing);
         assert!(decoders.contains("h264_amf"));
+        assert!(decoders.contains("av1"));
+        assert!(decoders.contains("libdav1d"));
+        assert!(decoders.contains("libaom-av1"));
         assert!(!decoders.contains("mpeg2_amf"));
         assert!(!decoders.contains("aac"));
         assert!(!decoders.contains("dvdsub"));
@@ -875,6 +1045,9 @@ vpp_qsv AVOptions:
             ..Default::default()
         };
         assert!(info.has_decoder("h264_amf"));
+        assert!(info.has_decoder("av1"));
+        assert!(info.has_decoder("libdav1d"));
+        assert!(info.has_decoder("libaom-av1"));
         assert!(!info.has_decoder("mpeg2_amf"));
     }
 
@@ -1045,6 +1218,25 @@ vpp_qsv AVOptions:
         );
     }
 
+    #[test]
+    fn parse_encoders_skips_legend_and_collects_known_video_and_audio() {
+        let listing = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n \
+                       V....D libx264              libx264 H.264 / AVC\n \
+                       V....D hevc_nvenc           NVIDIA NVENC hevc encoder\n \
+                       V....D unknown_enc          Unknown\n \
+                       A....D aac                  AAC (Advanced Audio Coding)\n \
+                       A....D ac3                  ATSC A/52A (AC-3)\n \
+                       S..... ass                  ASS subtitle\n";
+        let encoders = FfmpegInfo::parse_encoders(listing);
+        assert!(encoders.contains("libx264"));
+        assert!(encoders.contains("hevc_nvenc"));
+        assert!(encoders.contains("aac"));
+        assert!(encoders.contains("ac3"));
+        assert!(!encoders.contains("unknown_enc"));
+        assert!(!encoders.contains("ass"));
+        assert!(!encoders.contains("Video"));
+    }
+
     #[cfg(unix)]
     fn write_fake_ffmpeg(dir: &Path, script: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -1064,7 +1256,7 @@ vpp_qsv AVOptions:
             "#!/bin/sh\n\
              case \"$1 $2\" in\n\
                '-version '*) echo 'ffmpeg version n9.1 Copyright'; exit 0 ;;\n\
-               '-hide_banner -decoders') exit 1 ;;\n\
+               '-hide_banner -encoders') exit 1 ;;\n\
              esac\n\
              exit 0\n",
         );
@@ -1073,7 +1265,7 @@ vpp_qsv AVOptions:
             .await
             .expect_err("nonzero probe exit must fail");
         assert!(
-            matches!(err, FFPipelineError::FfmpegCapabilitiesError(ref msg) if msg.contains("decoders")),
+            matches!(err, FFPipelineError::FfmpegCapabilitiesError(ref msg) if msg.contains("encoders")),
             "{err:?}"
         );
     }

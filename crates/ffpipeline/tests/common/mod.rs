@@ -281,7 +281,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
         &test_case.expected_copy,
         "unexpected copy decisions"
     );
-    pipeline.optimize();
+    pipeline.optimize().unwrap();
     prescale_still_images(test_env, &mut pipeline, &dir.path().join("cache")).await;
     let args: Vec<String> = pipeline.args().iter().map(|a| a.to_string()).collect();
     assert_stream_copy(&args, "-vcodec", video_copied);
@@ -588,7 +588,7 @@ pub async fn run_canvas_test(
         },
     );
     let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
-    pipeline.optimize();
+    pipeline.optimize().unwrap();
     let args = pipeline.args();
 
     let filter = args
@@ -777,7 +777,7 @@ pub async fn run_loudnorm_canvas_test(test_env: &TestEnv, accel: Option<Hardware
         },
     );
     let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
-    pipeline.optimize();
+    pipeline.optimize().unwrap();
 
     let (success, stderr) = run_ffmpeg_pipeline(&test_env.ffmpeg, &pipeline).await;
     assert!(success, "ffmpeg failed:\n{stderr}");
@@ -1602,7 +1602,7 @@ pub async fn run_prescaled_watermark_matches(
         let input = build_input(&source, probe, test_case.params.duration, Some(watermark));
         let output = build_output(dir.path(), test_case.params);
         let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         assert_eq!(
             pipeline.still_image_bakes().len(),
             1,
@@ -1727,7 +1727,7 @@ pub async fn run_watermark_keeps_main_range(
         let input = build_input(&source, probe, test_case.params.duration, watermark);
         let output = build_output(dir.path(), test_case.params);
         let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let (success, stderr) = run_ffmpeg_pipeline(&test_env.ffmpeg, &pipeline).await;
         assert!(
             success,

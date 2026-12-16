@@ -145,7 +145,7 @@ async fn run_copy_seek_path(
                 audio: (!transcode_ac3).then_some(CopyDecision::Copy),
             }
         );
-        pipeline.optimize();
+        pipeline.optimize().unwrap();
         let (success, stderr) = run_ffmpeg_pipeline(&env.ffmpeg, &pipeline).await;
         assert!(success, "chunk {n} failed: {stderr}");
 

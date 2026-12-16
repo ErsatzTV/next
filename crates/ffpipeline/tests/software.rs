@@ -377,7 +377,7 @@ async fn canvas_local() {
         },
     );
     let mut pipeline = generate_pipeline(&env.ffmpeg_info, input, output).unwrap();
-    pipeline.optimize();
+    pipeline.optimize().unwrap();
     let args = pipeline.args();
     let canvas_index = args
         .iter()
