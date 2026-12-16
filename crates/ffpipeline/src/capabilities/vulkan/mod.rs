@@ -77,6 +77,7 @@ pub struct VulkanCapabilities {
     pub(crate) supported_decoders: HashMap<VideoFormat, Vec<u8>>,
     pub(crate) supported_encoders: HashMap<VideoFormat, Vec<u8>>,
     pub(crate) can_import_drm_prime: bool,
+    pub(crate) decode_dpb_coincide: bool,
 }
 
 impl VulkanCapabilities {
@@ -98,6 +99,10 @@ impl VulkanCapabilities {
 
     pub fn can_import_drm_prime(&self) -> bool {
         self.can_import_drm_prime
+    }
+
+    pub fn decode_dpb_coincide(&self) -> bool {
+        self.decode_dpb_coincide
     }
 
     pub fn device_index(&self) -> u32 {

@@ -248,9 +248,11 @@ impl HwAccel for Vaapi {
 
     fn codec_for_format(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         let entrypoint = self.encode_entrypoint(format, bit_depth);
         let mut options = Vec::new();
@@ -981,7 +983,7 @@ mod tests {
             vaapi.capabilities.vendor = vendor.to_string();
             let options = |format| {
                 vaapi
-                    .codec_for_format(&format, 8, None)
+                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1008,7 +1010,7 @@ mod tests {
             vaapi.capabilities.amd_encode_engine = engine;
             let options = |format| {
                 vaapi
-                    .codec_for_format(&format, 8, None)
+                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1055,7 +1057,7 @@ mod tests {
             }
             let options = |format| {
                 vaapi
-                    .codec_for_format(&format, 8, None)
+                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1096,7 +1098,7 @@ mod tests {
         ] {
             vaapi.prefer_low_power = prefer_low_power;
             let options = vaapi
-                .codec_for_format(&format, 8, None)
+                .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
                 .unwrap()
                 .options
                 .join(" ");

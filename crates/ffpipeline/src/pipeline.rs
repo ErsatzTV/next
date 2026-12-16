@@ -684,7 +684,6 @@ impl Pipeline {
             .map(|input| input_settings.select_graphics_stream(input))
             .collect();
 
-        let video_transcode = &final_output_settings.video.transcode;
         let is_still_image = input_settings.video_input.probe_result.is_still_image();
 
         let subtitle_burn = subtitle_burn(&input_settings, &final_output_settings, video_stream);
@@ -741,6 +740,22 @@ impl Pipeline {
             }
         }
 
+        let hdr = match (
+            video_stream.dv_profile,
+            video_stream.color_params.color_transfer.as_deref(),
+        ) {
+            (Some(5), _) => HdrFormat::Dv5,
+            (_, Some("smpte2084")) if video_stream.color_params.has_hdr10_metadata => {
+                HdrFormat::Hdr10
+            }
+            (_, Some("smpte2084")) => HdrFormat::Pq,
+            (_, Some("arib-std-b67")) => HdrFormat::Hlg,
+            _ => HdrFormat::None,
+        };
+
+        let video_transcode = &final_output_settings.video.transcode;
+        let will_tonemap = hdr != HdrFormat::None;
+
         // TODO: add target profile to config
         let mut video_encoder = match &copy_decisions.video {
             Some(CopyDecision::Copy) => VideoEncoder::Copy,
@@ -751,7 +766,32 @@ impl Pipeline {
                     .accel
                     .as_ref()
                     .filter(|a| a.can_encode(&format, bit_depth))
-                    .and_then(|a| a.codec_for_format(&format, bit_depth, video_transcode.size))
+                    .and_then(|a| {
+                        let codec = a.codec_for_format(
+                            ffmpeg_info,
+                            &format,
+                            bit_depth,
+                            video_transcode.size,
+                            Some(video_stream),
+                        )?;
+
+                        // Without 0027, hevc_amf can emit VPS after SPS/PPS,
+                        // breaking hevc_metadata.
+                        // will_tonemap must match the HDR->SDR check in optimize().
+                        if matches!(a, HardwareAccel::Amf(_))
+                            && codec.codec_name == "hevc_amf"
+                            && !ffmpeg_info.capabilities().amf_hevc_metadata_reliable
+                            && a.metadata_bsf(&codec)
+                                .is_some_and(|bsf| bsf.is_active(will_tonemap))
+                        {
+                            log::debug!(
+                                "falling back from hevc_amf to software because HEVC metadata rewriting is required"
+                            );
+                            return None;
+                        }
+
+                        Some(codec)
+                    })
                     .filter(|codec| {
                         let available = ffmpeg_info.has_encoder(codec.codec_name);
                         if !available {
@@ -829,19 +869,6 @@ impl Pipeline {
             &video_encoder,
             final_output_settings.accel.as_ref(),
         );
-
-        let hdr = match (
-            video_stream.dv_profile,
-            video_stream.color_params.color_transfer.as_deref(),
-        ) {
-            (Some(5), _) => HdrFormat::Dv5,
-            (_, Some("smpte2084")) if video_stream.color_params.has_hdr10_metadata => {
-                HdrFormat::Hdr10
-            }
-            (_, Some("smpte2084")) => HdrFormat::Pq,
-            (_, Some("arib-std-b67")) => HdrFormat::Hlg,
-            _ => HdrFormat::None,
-        };
 
         if matches!(video_decoder, VideoDecoder::Software)
             && let Some(missing) = ffmpeg_info.missing_software_video_decoder(&video_stream.codec)
@@ -1564,11 +1591,11 @@ impl Pipeline {
                 .accel
                 .as_ref()
                 .and_then(|a| a.metadata_bsf(codec))
+                .filter(|bsf| bsf.is_active(tonemapped))
                 .map(|bsf| MetadataBsf {
                     bt709: bsf.bt709 && tonemapped,
                     ..bsf
                 })
-                .filter(|bsf| !bsf.is_empty())
             && let Some(index) = self
                 .output_options
                 .iter()
@@ -2892,7 +2919,8 @@ mod tests {
             ..FfmpegInfo::software_defaults()
         }
         .with_encoder("h264_amf")
-        .with_encoder("hevc_amf");
+        .with_encoder("hevc_amf")
+        .with_capabilities(crate::ffmpeg_info::FfmpegCapabilities::all());
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
         pipeline.optimize().unwrap();
         let args = pipeline.args();
@@ -4549,5 +4577,59 @@ mod tests {
         assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
         assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+    }
+
+    #[test]
+    fn conservative_amf_hevc_falls_back_to_libx265_only_when_metadata_bsf_active() {
+        let mut conservative = FfmpegInfo::software_defaults();
+        conservative
+            .hwaccels
+            .insert(crate::ffmpeg_info::KnownHardwareAccel::Amf.to_string());
+        conservative.encoders.insert(String::from("h264_amf"));
+        conservative.encoders.insert(String::from("hevc_amf"));
+
+        let run = |hdr: bool, format: EncodeFormat, bit_depth: u8| {
+            let mut input = multichannel_ac3_input("main.mkv");
+            if hdr {
+                for probe in [
+                    &mut input.video_input.probe_result,
+                    &mut input.audio_input.probe_result,
+                ] {
+                    if let crate::probe::ProbeResultStream::Video(video) = &mut probe.streams[0] {
+                        video.codec = "hevc".to_owned();
+                        video.pix_fmt = "yuv420p10le".to_owned();
+                        video.color_params = crate::probe::ProbeResultColorParams {
+                            color_range: Some("tv".to_owned()),
+                            color_space: Some("bt2020nc".to_owned()),
+                            color_transfer: Some("smpte2084".to_owned()),
+                            color_primaries: Some("bt2020".to_owned()),
+                            has_hdr10_metadata: false,
+                        };
+                    }
+                }
+            }
+            let mut output = OutputSettings {
+                accel: Some(amf_encoder_only()),
+                ..stereo_output()
+            };
+            output.video.transcode.format = format;
+            output.video.transcode.bit_depth = bit_depth;
+            let mut pipeline = Pipeline::full(&conservative, input, output).unwrap();
+            pipeline.optimize().unwrap();
+            pipeline.args()
+        };
+
+        let sdr_hevc = run(false, EncodeFormat::Hevc, 8);
+        assert_eq!(arg_value(&sdr_hevc, "-vcodec"), Some("hevc_amf"));
+
+        let hdr_hevc = run(true, EncodeFormat::Hevc, 8);
+        assert_eq!(arg_value(&hdr_hevc, "-vcodec"), Some("libx265"));
+
+        let hdr_hevc_10 = run(true, EncodeFormat::Hevc, 10);
+        assert_eq!(arg_value(&hdr_hevc_10, "-vcodec"), Some("libx265"));
+
+        // h264_metadata is unaffected by 0027
+        let hdr_h264 = run(true, EncodeFormat::H264, 8);
+        assert_eq!(arg_value(&hdr_h264, "-vcodec"), Some("h264_amf"));
     }
 }

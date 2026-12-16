@@ -24,6 +24,7 @@ impl VulkanCapabilities {
             supported_decoders: HashMap::new(),
             supported_encoders: HashMap::new(),
             can_import_drm_prime: false,
+            decode_dpb_coincide: false,
         })
     }
 

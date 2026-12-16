@@ -1486,6 +1486,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         });
         let ffmpeg_info = FfmpegInfo {
@@ -1566,6 +1567,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         });
         let ffmpeg_info = FfmpegInfo {
@@ -1658,12 +1660,9 @@ mod tests {
             },
             None,
         ));
-        secondary_chain(
-            overlay,
-            Some(accel),
-            &ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]),
-            main_state,
-        )
+        let mut ffmpeg_info = ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]);
+        ffmpeg_info.capabilities = crate::ffmpeg_info::FfmpegCapabilities::all();
+        secondary_chain(overlay, Some(accel), &ffmpeg_info, main_state)
     }
 
     fn cuda_overlay_secondary(overlay: PipelineFilter) -> String {
@@ -2322,6 +2321,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime,
+                decode_dpb_coincide: false,
             }),
             // enable the other tonemap routes, so libplacebo must win over them
             ..vaapi_accel_with_tonemap(VaapiDriver::Ihd, true, true, true)
@@ -2330,6 +2330,7 @@ mod tests {
 
     fn ffmpeg_info_with_libplacebo() -> FfmpegInfo {
         FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
             hwaccels: HashSet::from([KnownHardwareAccel::Vulkan.to_string()]),
             video_filter_options: HashMap::from([(
                 KnownVideoFilter::LibPlacebo.to_string(),
@@ -2352,6 +2353,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         });
         let ffmpeg_info = FfmpegInfo {
@@ -2391,6 +2393,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         });
         let mut chain = FilterChain::new(filters.into_iter().map(PipelineFilter::Video).collect());
@@ -2463,6 +2466,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         });
         let mut chain = FilterChain::new(vec![
@@ -3817,7 +3821,8 @@ mod tests {
             },
             None,
         ));
-        let ffmpeg_info = ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]);
+        let mut ffmpeg_info = ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]);
+        ffmpeg_info.capabilities = crate::ffmpeg_info::FfmpegCapabilities::all();
         let initial_state = sdr_state(FrameSurface::Cuda, PixelFormat::Nv12);
         let mut chain = FilterChain::new(vec![PipelineFilter::Overlay(OverlayFilter {
             kind: SoftwareOverlay::default().into(),
