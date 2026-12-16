@@ -4,12 +4,26 @@ use std::convert::Into;
 use std::iter::Iterator;
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use ersatztv_core::process;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, IntoEnumIterator, IntoStaticStr};
 
 use crate::error::FFPipelineError;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 9.1-2 shipped before `-etv_capabilities`.
+const LEGACY_9_1_2_VERSION_TOKENS: &[&str] = &["n9.1-etv.2", "9.1-etv.2"];
+
+const ETV_CAPABILITIES_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+struct EtvCapabilitiesReport {
+    schema_version: u32,
+    capabilities: Vec<String>,
+}
 
 static KNOWN_ACCELS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| KnownHardwareAccel::iter().map(|x| x.into()).collect());
@@ -154,8 +168,203 @@ pub enum KnownDecoders {
     Vp9Amf,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FfmpegBehaviorProfile {
+    #[default]
+    Conservative,
+    Partial,
+    Full,
+}
+
+impl FfmpegBehaviorProfile {
+    pub fn from_capabilities(capabilities: &FfmpegCapabilities) -> Self {
+        if *capabilities == FfmpegCapabilities::all() {
+            Self::Full
+        } else if *capabilities == FfmpegCapabilities::conservative() {
+            Self::Conservative
+        } else {
+            Self::Partial
+        }
+    }
+}
+
+/// Runtime capabilities that feature listings alone cannot prove.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FfmpegCapabilities {
+    pub paced_input_handles_sparse_subtitles: bool,
+    pub shortest_schedules_separate_inputs: bool,
+    pub qsv_decode_reliable: bool,
+    pub qsv_fixed_pool_d3d11_reliable: bool,
+    pub vaapi_hevc_surface_alignment: bool,
+    pub vaapi_libplacebo_tonemap_safe: bool,
+    pub skipped_picture_captions_reliable: bool,
+    pub videotoolbox_caption_sei_reliable: bool,
+    pub videotoolbox_hw_decode_fallback_reliable: bool,
+    pub amf_decode_reliable: bool,
+    pub amf_vpp_reliable: bool,
+    pub amf_hevc_metadata_reliable: bool,
+    pub cuda_pad_extended_formats: bool,
+    pub hw_overlay_honors_visible_size: bool,
+    pub vulkan_temporal_filter_lock_safe: bool,
+    pub scale_vulkan_honors_frame_size: bool,
+    pub rkmpp_forced_idr_exact: bool,
+    pub rkmpp_nv15_swscale_safe: bool,
+}
+
+impl FfmpegCapabilities {
+    pub const ALL_NAMES: &[&str] = &[
+        "paced_input_handles_sparse_subtitles",
+        "shortest_schedules_separate_inputs",
+        "qsv_decode_reliable",
+        "qsv_fixed_pool_d3d11_reliable",
+        "vaapi_hevc_surface_alignment",
+        "vaapi_libplacebo_tonemap_safe",
+        "skipped_picture_captions_reliable",
+        "videotoolbox_caption_sei_reliable",
+        "videotoolbox_hw_decode_fallback_reliable",
+        "amf_decode_reliable",
+        "amf_vpp_reliable",
+        "amf_hevc_metadata_reliable",
+        "cuda_pad_extended_formats",
+        "hw_overlay_honors_visible_size",
+        "vulkan_temporal_filter_lock_safe",
+        "scale_vulkan_honors_frame_size",
+        "rkmpp_forced_idr_exact",
+        "rkmpp_nv15_swscale_safe",
+    ];
+
+    pub const fn conservative() -> Self {
+        Self {
+            paced_input_handles_sparse_subtitles: false,
+            shortest_schedules_separate_inputs: false,
+            qsv_decode_reliable: false,
+            qsv_fixed_pool_d3d11_reliable: false,
+            vaapi_hevc_surface_alignment: false,
+            vaapi_libplacebo_tonemap_safe: false,
+            skipped_picture_captions_reliable: false,
+            videotoolbox_caption_sei_reliable: false,
+            videotoolbox_hw_decode_fallback_reliable: false,
+            amf_decode_reliable: false,
+            amf_vpp_reliable: false,
+            amf_hevc_metadata_reliable: false,
+            cuda_pad_extended_formats: false,
+            hw_overlay_honors_visible_size: false,
+            vulkan_temporal_filter_lock_safe: false,
+            scale_vulkan_honors_frame_size: false,
+            rkmpp_forced_idr_exact: false,
+            rkmpp_nv15_swscale_safe: false,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            paced_input_handles_sparse_subtitles: true,
+            shortest_schedules_separate_inputs: true,
+            qsv_decode_reliable: true,
+            qsv_fixed_pool_d3d11_reliable: true,
+            vaapi_hevc_surface_alignment: true,
+            vaapi_libplacebo_tonemap_safe: true,
+            skipped_picture_captions_reliable: true,
+            videotoolbox_caption_sei_reliable: true,
+            videotoolbox_hw_decode_fallback_reliable: true,
+            amf_decode_reliable: true,
+            amf_vpp_reliable: true,
+            amf_hevc_metadata_reliable: true,
+            cuda_pad_extended_formats: true,
+            hw_overlay_honors_visible_size: true,
+            vulkan_temporal_filter_lock_safe: true,
+            scale_vulkan_honors_frame_size: true,
+            rkmpp_forced_idr_exact: true,
+            rkmpp_nv15_swscale_safe: true,
+        }
+    }
+
+    pub const fn etv_9_1_2() -> Self {
+        Self {
+            paced_input_handles_sparse_subtitles: true,
+            shortest_schedules_separate_inputs: true,
+            qsv_decode_reliable: true,
+            qsv_fixed_pool_d3d11_reliable: true,
+            vaapi_hevc_surface_alignment: true,
+            vaapi_libplacebo_tonemap_safe: true,
+            skipped_picture_captions_reliable: true,
+            videotoolbox_caption_sei_reliable: true,
+            videotoolbox_hw_decode_fallback_reliable: true,
+            amf_decode_reliable: true,
+            amf_vpp_reliable: true,
+            amf_hevc_metadata_reliable: true,
+            cuda_pad_extended_formats: true,
+            hw_overlay_honors_visible_size: true,
+            vulkan_temporal_filter_lock_safe: true,
+            scale_vulkan_honors_frame_size: true,
+            rkmpp_forced_idr_exact: true,
+            rkmpp_nv15_swscale_safe: true,
+        }
+    }
+
+    pub fn set_by_name(&mut self, name: &str) -> bool {
+        match name {
+            "paced_input_handles_sparse_subtitles" => {
+                self.paced_input_handles_sparse_subtitles = true;
+            }
+            "shortest_schedules_separate_inputs" => {
+                self.shortest_schedules_separate_inputs = true;
+            }
+            "qsv_decode_reliable" => self.qsv_decode_reliable = true,
+            "qsv_fixed_pool_d3d11_reliable" => self.qsv_fixed_pool_d3d11_reliable = true,
+            "vaapi_hevc_surface_alignment" => self.vaapi_hevc_surface_alignment = true,
+            "vaapi_libplacebo_tonemap_safe" => self.vaapi_libplacebo_tonemap_safe = true,
+            "skipped_picture_captions_reliable" => {
+                self.skipped_picture_captions_reliable = true;
+            }
+            "videotoolbox_caption_sei_reliable" => {
+                self.videotoolbox_caption_sei_reliable = true;
+            }
+            "videotoolbox_hw_decode_fallback_reliable" => {
+                self.videotoolbox_hw_decode_fallback_reliable = true;
+            }
+            "amf_decode_reliable" => self.amf_decode_reliable = true,
+            "amf_vpp_reliable" => self.amf_vpp_reliable = true,
+            "amf_hevc_metadata_reliable" => self.amf_hevc_metadata_reliable = true,
+            "cuda_pad_extended_formats" => self.cuda_pad_extended_formats = true,
+            "hw_overlay_honors_visible_size" => self.hw_overlay_honors_visible_size = true,
+            "vulkan_temporal_filter_lock_safe" => self.vulkan_temporal_filter_lock_safe = true,
+            "scale_vulkan_honors_frame_size" => self.scale_vulkan_honors_frame_size = true,
+            "rkmpp_forced_idr_exact" => self.rkmpp_forced_idr_exact = true,
+            "rkmpp_nv15_swscale_safe" => self.rkmpp_nv15_swscale_safe = true,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> (Self, Vec<&'a str>) {
+        let mut caps = Self::conservative();
+        let mut unknown = Vec::new();
+        for name in names {
+            if !caps.set_by_name(name) {
+                unknown.push(name);
+            }
+        }
+        (caps, unknown)
+    }
+
+    pub fn resolve(reported: Option<Self>, version: Option<&str>) -> Self {
+        if let Some(caps) = reported {
+            return caps;
+        }
+        if version.is_some_and(|v| LEGACY_9_1_2_VERSION_TOKENS.contains(&v)) {
+            return Self::etv_9_1_2();
+        }
+        Self::conservative()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FfmpegInfo {
+    pub(crate) version: Option<String>,
+    pub(crate) behavior_profile: FfmpegBehaviorProfile,
+    pub(crate) capabilities: FfmpegCapabilities,
     pub(crate) hwaccels: HashSet<String>,
     pub(crate) decoders: HashSet<String>,
     pub(crate) video_filters: HashSet<String>,
@@ -199,9 +408,15 @@ impl FfmpegInfo {
         preferred_filters: &[String],
         option_probed_filters: &[KnownVideoFilter],
     ) -> Result<FfmpegInfo, FFPipelineError> {
-        let hwaccels = Self::load_hw_accels(path).await?;
-        let decoders = Self::load_decoders(path).await?;
-        let video_filters = Self::load_video_filters(path, disabled_filters).await?;
+        let (version, reported_capabilities, hwaccels, decoders, video_filters) = tokio::try_join!(
+            Self::load_version(path),
+            Self::load_etv_capabilities(path),
+            Self::load_hw_accels(path),
+            Self::load_decoders(path),
+            Self::load_video_filters(path, disabled_filters),
+        )?;
+        let capabilities = FfmpegCapabilities::resolve(reported_capabilities, version.as_deref());
+        let behavior_profile = FfmpegBehaviorProfile::from_capabilities(&capabilities);
 
         // filter preferred by known video filters
         let mut preferred: HashMap<String, usize> = HashMap::new();
@@ -221,12 +436,33 @@ impl FfmpegInfo {
         }
 
         Ok(FfmpegInfo {
+            version,
+            behavior_profile,
+            capabilities,
             hwaccels,
             decoders,
             video_filters,
             preferred_filters: preferred,
             video_filter_options,
         })
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn behavior_profile(&self) -> FfmpegBehaviorProfile {
+        self.behavior_profile
+    }
+
+    pub fn capabilities(&self) -> &FfmpegCapabilities {
+        &self.capabilities
+    }
+
+    pub fn with_capabilities(mut self, capabilities: FfmpegCapabilities) -> Self {
+        self.behavior_profile = FfmpegBehaviorProfile::from_capabilities(&capabilities);
+        self.capabilities = capabilities;
+        self
     }
 
     pub fn hw_accels(&self) -> Vec<String> {
@@ -330,14 +566,95 @@ impl FfmpegInfo {
             .unwrap_or(usize::MAX)
     }
 
-    async fn load_hw_accels(path: &Path) -> Result<HashSet<String>, FFPipelineError> {
-        let output = process::command(path)
-            .args(["-hide_banner", "-hwaccels"])
-            .output()
-            .await
-            .map_err(|_| FFPipelineError::FfmpegCapabilitiesError(String::from("hwaccels")))?;
+    async fn run_probe(path: &Path, args: &[&str], label: &str) -> Result<String, FFPipelineError> {
+        let output =
+            tokio::time::timeout(PROBE_TIMEOUT, process::command(path).args(args).output())
+                .await
+                .map_err(|_| {
+                    FFPipelineError::FfmpegCapabilitiesError(format!("{label}: timed out"))
+                })?
+                .map_err(|err| {
+                    FFPipelineError::FfmpegCapabilitiesError(format!("{label}: {err}"))
+                })?;
+
+        if !output.status.success() {
+            return Err(FFPipelineError::FfmpegCapabilitiesError(format!(
+                "{label}: exited with {}",
+                output.status
+            )));
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn load_version(path: &Path) -> Result<Option<String>, FFPipelineError> {
+        let stdout = Self::run_probe(path, &["-version"], "version").await?;
+        Ok(Self::parse_version(&stdout))
+    }
+
+    /// Non-zero exit means the flag is unsupported (stock, 9.1-2), not a load failure.
+    async fn load_etv_capabilities(
+        path: &Path,
+    ) -> Result<Option<FfmpegCapabilities>, FFPipelineError> {
+        let output = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            process::command(path)
+                .args(["-hide_banner", "-etv_capabilities"])
+                .output(),
+        )
+        .await
+        .map_err(|_| {
+            FFPipelineError::FfmpegCapabilitiesError(String::from("etv_capabilities: timed out"))
+        })?
+        .map_err(|err| {
+            FFPipelineError::FfmpegCapabilitiesError(format!("etv_capabilities: {err}"))
+        })?;
+
+        if !output.status.success() {
+            return Ok(None);
+        }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(Self::parse_etv_capabilities(&stdout))
+    }
+
+    fn parse_etv_capabilities(stdout: &str) -> Option<FfmpegCapabilities> {
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let report: EtvCapabilitiesReport = match serde_json::from_str(trimmed) {
+            Ok(report) => report,
+            Err(err) => {
+                log::warn!("ignoring malformed -etv_capabilities output: {err}");
+                return None;
+            }
+        };
+        if report.schema_version != ETV_CAPABILITIES_SCHEMA_VERSION {
+            log::warn!(
+                "ignoring unsupported -etv_capabilities schema_version {}",
+                report.schema_version
+            );
+            return None;
+        }
+        let (caps, _unknown) =
+            FfmpegCapabilities::from_names(report.capabilities.iter().map(String::as_str));
+        Some(caps)
+    }
+
+    fn parse_version(banner: &str) -> Option<String> {
+        banner
+            .lines()
+            .next()?
+            .strip_prefix("ffmpeg version ")?
+            .split_whitespace()
+            .next()
+            .filter(|token| !token.is_empty())
+            .map(String::from)
+    }
+
+    async fn load_hw_accels(path: &Path) -> Result<HashSet<String>, FFPipelineError> {
+        let stdout = Self::run_probe(path, &["-hide_banner", "-hwaccels"], "hwaccels").await?;
 
         let mut accels: HashSet<String> = HashSet::new();
 
@@ -357,15 +674,8 @@ impl FfmpegInfo {
     }
 
     async fn load_decoders(path: &Path) -> Result<HashSet<String>, FFPipelineError> {
-        let output = process::command(path)
-            .args(["-hide_banner", "-decoders"])
-            .output()
-            .await
-            .map_err(|_| FFPipelineError::FfmpegCapabilitiesError(String::from("decoders")))?;
-
-        Ok(Self::parse_decoders(&String::from_utf8_lossy(
-            &output.stdout,
-        )))
+        let stdout = Self::run_probe(path, &["-hide_banner", "-decoders"], "decoders").await?;
+        Ok(Self::parse_decoders(&stdout))
     }
 
     /// Entries look like ` V....D h264_amf   H264 AMD AMF video decoder`. The legend
@@ -388,17 +698,10 @@ impl FfmpegInfo {
         path: &Path,
         filter: &str,
     ) -> Result<HashSet<String>, FFPipelineError> {
-        let output = process::command(path)
-            .args(["-hide_banner", "-h", &format!("filter={filter}")])
-            .output()
-            .await
-            .map_err(|_| {
-                FFPipelineError::FfmpegCapabilitiesError(format!("filter options: {filter}"))
-            })?;
-
-        Ok(Self::parse_filter_options(&String::from_utf8_lossy(
-            &output.stdout,
-        )))
+        let filter_arg = format!("filter={filter}");
+        let label = format!("filter options: {filter}");
+        let stdout = Self::run_probe(path, &["-hide_banner", "-h", &filter_arg], &label).await?;
+        Ok(Self::parse_filter_options(&stdout))
     }
 
     /// only option lines have a `<type>` in the second column; header lines and
@@ -422,13 +725,7 @@ impl FfmpegInfo {
         path: &Path,
         disabled_filters: &[String],
     ) -> Result<HashSet<String>, FFPipelineError> {
-        let output = process::command(path)
-            .args(["-hide_banner", "-filters"])
-            .output()
-            .await
-            .map_err(|_| FFPipelineError::FfmpegCapabilitiesError(String::from("filters")))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = Self::run_probe(path, &["-hide_banner", "-filters"], "filters").await?;
 
         let mut filters: HashSet<String> = HashSet::new();
 
@@ -627,5 +924,227 @@ vpp_qsv AVOptions:
         let input = r"/media/World's [2019]/ep's.mkv";
         let result = FfmpegInfo::escape_path(input);
         assert_eq!(result, r"/media/World\\\'s \[2019\]/ep\\\'s.mkv");
+    }
+
+    #[test]
+    fn parse_version_handles_pinned_stock_and_malformed_banners() {
+        assert_eq!(
+            FfmpegInfo::parse_version(
+                "ffmpeg version n9.1-etv.2 Copyright (c) 2000-2026 the FFmpeg developers\n"
+            )
+            .as_deref(),
+            Some("n9.1-etv.2")
+        );
+        assert_eq!(
+            FfmpegInfo::parse_version("ffmpeg version 9.1-etv.2 Copyright (c) 2000-2026\n")
+                .as_deref(),
+            Some("9.1-etv.2")
+        );
+        assert_eq!(
+            FfmpegInfo::parse_version("ffmpeg version n9.1 Copyright (c) 2000-2026\n").as_deref(),
+            Some("n9.1")
+        );
+        assert_eq!(FfmpegInfo::parse_version(""), None);
+        assert_eq!(FfmpegInfo::parse_version("not ffmpeg output\n"), None);
+        assert_eq!(FfmpegInfo::parse_version("ffmpeg version \n"), None);
+    }
+
+    #[test]
+    fn capability_resolution_uses_report_then_9_1_2_bridge_then_conservative() {
+        let (from_all_names, unknown) =
+            FfmpegCapabilities::from_names(FfmpegCapabilities::ALL_NAMES.iter().copied());
+        assert_eq!(from_all_names, FfmpegCapabilities::all());
+        assert!(unknown.is_empty());
+
+        for bridge in ["n9.1-etv.2", "9.1-etv.2"] {
+            let caps = FfmpegCapabilities::resolve(None, Some(bridge));
+            assert_eq!(caps, FfmpegCapabilities::etv_9_1_2(), "{bridge}");
+            assert_eq!(
+                FfmpegBehaviorProfile::from_capabilities(&caps),
+                FfmpegBehaviorProfile::Full,
+                "{bridge}"
+            );
+        }
+
+        for conservative in [
+            None,
+            Some(""),
+            Some("n9.1"),
+            Some("9.1"),
+            Some("n9.1-etv.1"),
+            Some("n9.1-etv.3"),
+            Some("n9.2-etv.1"),
+            Some("n9.1-etv.dev.1dee3b3b"),
+            Some("N-123456-gabcdef0"),
+            Some("7.1.1-Jellyfin"),
+        ] {
+            let caps = FfmpegCapabilities::resolve(None, conservative);
+            assert_eq!(caps, FfmpegCapabilities::conservative(), "{conservative:?}");
+            assert_eq!(
+                FfmpegBehaviorProfile::from_capabilities(&caps),
+                FfmpegBehaviorProfile::Conservative,
+                "{conservative:?}"
+            );
+        }
+
+        let (partial, _) = FfmpegCapabilities::from_names(["qsv_decode_reliable"]);
+        let resolved_partial = FfmpegCapabilities::resolve(Some(partial), Some("n9.1-etv.2"));
+        assert_eq!(resolved_partial, partial);
+        assert_eq!(
+            FfmpegBehaviorProfile::from_capabilities(&resolved_partial),
+            FfmpegBehaviorProfile::Partial
+        );
+
+        let resolved_empty = FfmpegCapabilities::resolve(
+            Some(FfmpegCapabilities::conservative()),
+            Some("n9.1-etv.2"),
+        );
+        assert_eq!(resolved_empty, FfmpegCapabilities::conservative());
+    }
+
+    #[test]
+    fn parse_etv_capabilities_handles_full_partial_unknown_and_invalid_reports() {
+        let full_json = serde_json::json!({
+            "schema_version": 1,
+            "capabilities": FfmpegCapabilities::ALL_NAMES,
+        })
+        .to_string();
+        let full = FfmpegInfo::parse_etv_capabilities(&full_json).expect("valid full report");
+        assert_eq!(full, FfmpegCapabilities::all());
+        assert_eq!(
+            FfmpegBehaviorProfile::from_capabilities(&full),
+            FfmpegBehaviorProfile::Full
+        );
+
+        let partial_with_future = r#"{
+            "schema_version": 1,
+            "capabilities": ["qsv_decode_reliable", "future_capability_from_newer_ffmpeg"]
+        }"#;
+        let partial =
+            FfmpegInfo::parse_etv_capabilities(partial_with_future).expect("valid partial report");
+        assert!(partial.qsv_decode_reliable);
+        assert!(!partial.amf_decode_reliable);
+        assert_eq!(
+            FfmpegBehaviorProfile::from_capabilities(&partial),
+            FfmpegBehaviorProfile::Partial
+        );
+
+        let empty = FfmpegInfo::parse_etv_capabilities(r#"{"schema_version":1,"capabilities":[]}"#)
+            .expect("valid empty report");
+        assert_eq!(empty, FfmpegCapabilities::conservative());
+        assert_eq!(
+            FfmpegBehaviorProfile::from_capabilities(&empty),
+            FfmpegBehaviorProfile::Conservative
+        );
+
+        assert_eq!(FfmpegInfo::parse_etv_capabilities(""), None);
+        assert_eq!(FfmpegInfo::parse_etv_capabilities("not json"), None);
+        assert_eq!(
+            FfmpegInfo::parse_etv_capabilities(r#"{"schema_version":2,"capabilities":[]}"#),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ffmpeg(dir: &Path, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("ffmpeg");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_fails_when_inventory_probe_exits_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = write_fake_ffmpeg(
+            dir.path(),
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               '-version '*) echo 'ffmpeg version n9.1 Copyright'; exit 0 ;;\n\
+               '-hide_banner -decoders') exit 1 ;;\n\
+             esac\n\
+             exit 0\n",
+        );
+
+        let err = FfmpegInfo::load(&ffmpeg, &[], &[], None)
+            .await
+            .expect_err("nonzero probe exit must fail");
+        assert!(
+            matches!(err, FFPipelineError::FfmpegCapabilitiesError(ref msg) if msg.contains("decoders")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_uses_conservative_profile_when_version_banner_is_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = write_fake_ffmpeg(
+            dir.path(),
+            "#!/bin/sh\n\
+             [ \"$1\" = -version ] && echo 'custom build without standard banner'\n\
+             exit 0\n",
+        );
+
+        let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
+            .await
+            .expect("working binary with malformed version should still load");
+        assert_eq!(info.version(), None);
+        assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Conservative);
+        assert_eq!(info.capabilities(), &FfmpegCapabilities::conservative());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_uses_etv_capabilities_report_for_unpinned_release_and_dev_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let all_json = serde_json::json!({
+            "schema_version": 1,
+            "capabilities": FfmpegCapabilities::ALL_NAMES,
+        })
+        .to_string();
+        let ffmpeg = write_fake_ffmpeg(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1 $2\" in\n\
+                   '-version '*) echo 'ffmpeg version n9.1-etv.dev.deadbeef Copyright' ;;\n\
+                   '-hide_banner -etv_capabilities') echo '{all_json}' ;;\n\
+                 esac\n\
+                 exit 0\n"
+            ),
+        );
+
+        let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
+            .await
+            .expect("dev build with -etv_capabilities should load");
+        assert_eq!(info.version(), Some("n9.1-etv.dev.deadbeef"));
+        assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Full);
+        assert_eq!(info.capabilities(), &FfmpegCapabilities::all());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_falls_back_to_9_1_2_bridge_when_etv_capabilities_flag_is_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = write_fake_ffmpeg(
+            dir.path(),
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               '-version '*) echo 'ffmpeg version n9.1-etv.2 Copyright'; exit 0 ;;\n\
+               '-hide_banner -etv_capabilities') exit 1 ;;\n\
+             esac\n\
+             exit 0\n",
+        );
+
+        let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
+            .await
+            .expect("9.1-2 bridge should load");
+        assert_eq!(info.version(), Some("n9.1-etv.2"));
+        assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Full);
+        assert_eq!(info.capabilities(), &FfmpegCapabilities::etv_9_1_2());
     }
 }
