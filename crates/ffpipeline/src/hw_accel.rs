@@ -70,6 +70,9 @@ pub trait HwAccel {
     fn encoder_filters(&self, _codec: &VideoCodec) -> Vec<VideoFilter> {
         Vec::new()
     }
+    fn encoder_requires_limited_range(&self, _codec: &VideoCodec) -> bool {
+        false
+    }
     fn encoder_gop_options(
         &self,
         _codec: &VideoCodec,

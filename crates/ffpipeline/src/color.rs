@@ -120,6 +120,7 @@ pub struct FrameColor {
     primaries: ColorTag,
     transfer: ColorTag,
     matrix: ColorTag,
+    full_range: bool,
 }
 
 impl FrameColor {
@@ -128,6 +129,7 @@ impl FrameColor {
             primaries: ColorTag::Named("bt709"),
             transfer: ColorTag::Named("bt709"),
             matrix: ColorTag::Named("bt709"),
+            full_range: false,
         }
     }
 
@@ -136,6 +138,7 @@ impl FrameColor {
             primaries: ColorTag::Named("bt2020"),
             transfer: ColorTag::Named("smpte2084"),
             matrix: ColorTag::Named("bt2020nc"),
+            full_range: false,
         }
     }
 
@@ -144,7 +147,16 @@ impl FrameColor {
             primaries: ColorTag::Named("bt2020"),
             transfer: ColorTag::Named("arib-std-b67"),
             matrix: ColorTag::Named("bt2020nc"),
+            full_range: false,
         }
+    }
+
+    pub(crate) const fn is_full_range(&self) -> bool {
+        self.full_range
+    }
+
+    pub(crate) fn set_full_range(&mut self, full_range: bool) {
+        self.full_range = full_range;
     }
 
     /// Sets all three values: the converter's defaults wash out 10-bit output.
@@ -260,6 +272,7 @@ impl From<&ProbeResultColorParams> for FrameColor {
             primaries: ColorTag::parse(params.color_primaries.as_deref(), PRIMARIES),
             transfer: ColorTag::parse(params.color_transfer.as_deref(), TRANSFERS),
             matrix: ColorTag::parse(params.color_space.as_deref(), MATRICES),
+            full_range: params.color_range.as_deref().map(str::trim) == Some("pc"),
         }
     }
 }

@@ -7,7 +7,7 @@ use crate::output_settings::VideoFilterOptions;
 use crate::overlay_filter::{OverlayFilter, OverlayKind, OverlayKindOp, OverlaySource};
 use crate::pipeline::{FrameState, FrameSurface, HdrFormat, PixelFormat, Sampling, SurfaceSet};
 use crate::video_filter::{
-    FormatFilter, HwDownloadFilter, HwUploadFilter, LimitedRangeFilter, PadFilter, VideoFilter,
+    ColorRangeFilter, FormatFilter, HwDownloadFilter, HwUploadFilter, PadFilter, VideoFilter,
     VideoFilterOp,
 };
 
@@ -18,6 +18,7 @@ pub(crate) struct EncoderTarget {
     pub(crate) pixel_format: Option<PixelFormat>,
     /// on `surface`, passed to the encoder without conversion
     pub(crate) also_accepts: Vec<PixelFormat>,
+    pub(crate) limited_range: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,7 @@ impl UploadTarget {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PipelineFilter {
     Audio(AudioFilter),
     Video(VideoFilter),
@@ -350,6 +352,7 @@ impl FilterChain {
                             surface: sec_req.surface,
                             pixel_format: Some(sec_req.pixel_format),
                             also_accepts: Vec::new(),
+                            limited_range: false,
                         },
                         UploadFor::Filters,
                     );
@@ -363,11 +366,19 @@ impl FilterChain {
                         .collect();
                     if matches!(best.kind, OverlayKind::Software(_)) {
                         Self::pin_limited_range(&mut best.secondary, sec_req.pixel_format);
-                    } else if sec_req.pixel_format.sampling() != Sampling::Rgb {
-                        Self::pin_limited_range_before_upload(
-                            &mut best.secondary,
-                            sec_req.pixel_format,
-                        );
+                    } else {
+                        if current_state.hdr_format == HdrFormat::None
+                            && Self::pin_limited_range_before_main_upload(&mut resolved)
+                        {
+                            current_state.color.set_full_range(false);
+                        }
+                        if sec_req.pixel_format.sampling() != Sampling::Rgb {
+                            Self::pin_range_before_upload(
+                                &mut best.secondary,
+                                sec_req.pixel_format,
+                                current_state.color.is_full_range(),
+                            );
+                        }
                     }
 
                     // track all secondary surfaces
@@ -377,6 +388,21 @@ impl FilterChain {
                     surfaces.insert(current_state.surface);
                     resolved.push(PipelineFilter::Overlay(best));
                 }
+            }
+        }
+
+        if encoder.limited_range
+            && current_state.hdr_format == HdrFormat::None
+            && current_state.color.is_full_range()
+        {
+            if current_state.surface == FrameSurface::System {
+                let pin: VideoFilter = ColorRangeFilter { full_range: false }.into();
+                pin.apply_to(&mut current_state);
+                resolved.push(PipelineFilter::Video(pin));
+            } else if Self::pin_limited_range_before_main_upload(&mut resolved) {
+                current_state.color.set_full_range(false);
+            } else {
+                log::warn!("full-range frames reach an encoder that requires limited range");
             }
         }
 
@@ -536,17 +562,47 @@ impl FilterChain {
             .iter()
             .rposition(|f| matches!(f, VideoFilter::Format(f) if f.format == format))
             .map_or(secondary.len(), |i| i + 1);
-        secondary.insert(index, LimitedRangeFilter.into());
+        secondary.insert(index, ColorRangeFilter { full_range: false }.into());
     }
 
-    /// YUV hardware overlays (overlay_cuda) do not convert range; ffmpeg 9 negotiates full-range
-    /// uploads (8.x used limited). Overlays convert RGB uploads.
-    fn pin_limited_range_before_upload(secondary: &mut Vec<VideoFilter>, format: PixelFormat) {
+    /// YUV hardware overlays (overlay_cuda) don't convert range and fail negotiation on a
+    /// mismatch. RGB uploads are converted.
+    fn pin_range_before_upload(
+        secondary: &mut Vec<VideoFilter>,
+        format: PixelFormat,
+        full_range: bool,
+    ) {
         if let Some(index) = secondary
             .iter()
             .rposition(|f| matches!(f, VideoFilter::Format(f) if f.format == format))
         {
-            secondary.insert(index + 1, LimitedRangeFilter.into());
+            secondary.insert(index + 1, ColorRangeFilter { full_range }.into());
+        }
+    }
+
+    /// Stops a full-range overlay (BGRA JPEG) from negotiating full range back through hwupload
+    /// onto a software-decoded main. Returns `true` if main has an `HwUpload` (now limited range).
+    fn pin_limited_range_before_main_upload(resolved: &mut Vec<PipelineFilter>) -> bool {
+        if let Some(index) = resolved
+            .iter()
+            .rposition(|f| matches!(f, PipelineFilter::Video(VideoFilter::HwUpload(_))))
+        {
+            let already_pinned = index > 0
+                && matches!(
+                    resolved[index - 1],
+                    PipelineFilter::Video(VideoFilter::ColorRange(ColorRangeFilter {
+                        full_range: false
+                    }))
+                );
+            if !already_pinned {
+                resolved.insert(
+                    index,
+                    PipelineFilter::Video(ColorRangeFilter { full_range: false }.into()),
+                );
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -1396,6 +1452,7 @@ mod tests {
                 surface: main.surface,
                 pixel_format: Some(main.pixel_format),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.build("0:a", "0:v", None, &[Some(String::from("1:0"))]);
@@ -1448,6 +1505,7 @@ mod tests {
                 surface: FrameSurface::Vulkan,
                 pixel_format: Some(main.pixel_format),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.build("0:a", "0:v", None, &[Some(String::from("1:0"))]);
@@ -1587,7 +1645,7 @@ mod tests {
         assert_eq!(sec.matches("format=").count(), 1, "{sec}");
     }
 
-    fn cuda_overlay_secondary(overlay: PipelineFilter) -> String {
+    fn cuda_overlay_secondary_for_state(overlay: PipelineFilter, main_state: FrameState) -> String {
         use crate::accel::cuda::Cuda;
         use crate::capabilities::nvidia::NvidiaCapabilities;
 
@@ -1604,8 +1662,12 @@ mod tests {
             overlay,
             Some(accel),
             &ffmpeg_info_with_filters(&[KnownVideoFilter::OverlayCuda]),
-            sdr_state(FrameSurface::Cuda, PixelFormat::Nv12),
+            main_state,
         )
+    }
+
+    fn cuda_overlay_secondary(overlay: PipelineFilter) -> String {
+        cuda_overlay_secondary_for_state(overlay, sdr_state(FrameSurface::Cuda, PixelFormat::Nv12))
     }
 
     #[test]
@@ -1629,6 +1691,48 @@ mod tests {
             secondary_source: OverlaySource::Graphics(0),
             location: None,
         }));
+
+        assert_eq!(
+            sec,
+            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload_cuda[v_s0]"
+        );
+    }
+
+    #[test]
+    fn cuda_overlay_matches_hardware_resident_full_range_main() {
+        let mut main = sdr_state(FrameSurface::Cuda, PixelFormat::Nv12);
+        main.color.set_full_range(true);
+        let sec = cuda_overlay_secondary_for_state(
+            PipelineFilter::Overlay(OverlayFilter {
+                kind: SoftwareOverlay::default().into(),
+                secondary: Vec::new(),
+                secondary_initial_state: sdr_state(FrameSurface::System, PixelFormat::Rgba),
+                secondary_source: OverlaySource::Graphics(0),
+                location: None,
+            }),
+            main,
+        );
+
+        assert_eq!(
+            sec,
+            "[1:0]format=yuva420p,format=color_ranges=pc,hwupload_cuda[v_s0]"
+        );
+    }
+
+    #[test]
+    fn cuda_overlay_pins_limited_range_for_uploaded_full_range_main() {
+        let mut main = sdr_state(FrameSurface::System, PixelFormat::Yuv420p);
+        main.color.set_full_range(true);
+        let sec = cuda_overlay_secondary_for_state(
+            PipelineFilter::Overlay(OverlayFilter {
+                kind: SoftwareOverlay::default().into(),
+                secondary: Vec::new(),
+                secondary_initial_state: sdr_state(FrameSurface::System, PixelFormat::Rgba),
+                secondary_source: OverlaySource::Graphics(0),
+                location: None,
+            }),
+            main,
+        );
 
         assert_eq!(
             sec,
@@ -1767,6 +1871,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -1806,6 +1911,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -1848,6 +1954,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -1920,6 +2027,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.build("0:a", "0:v", None, &[]);
@@ -2009,6 +2117,7 @@ mod tests {
                 surface: FrameSurface::Qsv,
                 pixel_format: Some(PixelFormat::Bgra),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.filters
@@ -2071,6 +2180,7 @@ mod tests {
                 surface: FrameSurface::VideoToolbox,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -2115,6 +2225,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -2263,6 +2374,7 @@ mod tests {
                 surface: FrameSurface::Vulkan,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -2294,6 +2406,7 @@ mod tests {
                 surface: FrameSurface::Vulkan,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         video_args(&chain)
@@ -2368,6 +2481,7 @@ mod tests {
                 surface: FrameSurface::System,
                 pixel_format: Some(PixelFormat::Yuv420p),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.optimize();
@@ -2506,6 +2620,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -2556,6 +2671,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain
@@ -2753,6 +2869,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -2814,6 +2931,7 @@ mod tests {
                     surface: FrameSurface::System,
                     pixel_format: Some(PixelFormat::Yuv420p),
                     also_accepts: Vec::new(),
+                    limited_range: false,
                 },
             );
             chain.build("0:a", "0:v", None, &[]);
@@ -2850,6 +2968,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.build("0:a", "0:v", None, &[]);
@@ -3076,6 +3195,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3152,6 +3272,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3206,6 +3327,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
         chain.build("0:a", "0:v", None, &[]);
@@ -3296,6 +3418,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3379,6 +3502,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3439,6 +3563,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: None,
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3513,6 +3638,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: None,
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3586,6 +3712,7 @@ mod tests {
                 surface: FrameSurface::Vaapi,
                 pixel_format: Some(PixelFormat::Nv12),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3643,6 +3770,7 @@ mod tests {
                 surface: FrameSurface::Cuda,
                 pixel_format: Some(encoder_pixel_format),
                 also_accepts: Vec::new(),
+                limited_range: false,
             },
         );
 
@@ -3707,6 +3835,7 @@ mod tests {
                 surface: encoder_surface,
                 pixel_format: Some(encoder_pixel_format),
                 also_accepts: encoder_also_accepts.to_vec(),
+                limited_range: false,
             },
         );
 
@@ -3760,6 +3889,40 @@ mod tests {
                 "format=yuva420p",
                 "hwupload_cuda"
             ]
+        );
+    }
+
+    #[test]
+    fn pin_limited_range_before_main_upload_pins_once_before_hwupload() {
+        let mut resolved = vec![
+            PipelineFilter::Video(
+                FormatFilter {
+                    format: PixelFormat::Nv12,
+                }
+                .into(),
+            ),
+            PipelineFilter::Video(
+                HwUploadFilter {
+                    target_surface: FrameSurface::Qsv,
+                    source_format: PixelFormat::Nv12,
+                }
+                .into(),
+            ),
+        ];
+
+        FilterChain::pin_limited_range_before_main_upload(&mut resolved);
+        FilterChain::pin_limited_range_before_main_upload(&mut resolved);
+
+        let args: Vec<_> = resolved
+            .iter()
+            .filter_map(|f| match f {
+                PipelineFilter::Video(v) => v.as_arg(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            args,
+            vec!["format=nv12", "format=color_ranges=tv", "hwupload"]
         );
     }
 }

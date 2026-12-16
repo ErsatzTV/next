@@ -849,6 +849,14 @@ macro_rules! shared_tests {
             }
         }
 
+        #[::tokio::test]
+        #[ignore]
+        async fn watermark_sdr_main_range() {
+            if let Some(env) = $crate::common::test_env().await {
+                $crate::common::run_watermark_sdr_main_range(env, $accel().await).await;
+            }
+        }
+
         /// The item ends with the audio, 101 ms after the video and off a frame boundary. With an
         /// endless fade loop, overlay_vaapi kept emitting frames at the last main pts after main
         /// EOF; the encoder dropped them all and ffmpeg never reached -t.

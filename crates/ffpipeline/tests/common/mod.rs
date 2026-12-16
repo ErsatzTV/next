@@ -18,7 +18,8 @@ use ffpipeline::output_settings::{
 };
 use ffpipeline::overlay_filter::FramePoint;
 use ffpipeline::pipeline::{
-    AudioFormat, EncodeFormat, Hz, Kbps, Pipeline, SEGMENT_SECONDS, VideoFormat, generate_pipeline,
+    AudioFormat, EncodeFormat, Hz, Kbps, Pipeline, PixelFormat, SEGMENT_SECONDS, VideoFormat,
+    generate_pipeline,
 };
 use ffpipeline::probe::{
     ProbeDeps, ProbeResult, ProbeResultAudioStream, ProbeResultStream, ProbeResultVideoStream,
@@ -1779,6 +1780,382 @@ pub async fn run_watermark_keeps_main_range(
         "watermark changed the main video's levels: low {low:.1} -> {wm_low:.1}, \
          high {high:.1} -> {wm_high:.1}"
     );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SignalRangeStats {
+    min: f64,
+    low: f64,
+    avg: f64,
+    high: f64,
+    max: f64,
+}
+
+async fn measure_signal_stats(
+    test_env: &TestEnv,
+    dir: &tempfile::TempDir,
+    filter: &str,
+) -> SignalRangeStats {
+    let segments: Vec<String> = find_segments(dir.path())
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        ersatztv_core::process::command(&test_env.ffmpeg)
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(format!("concat:{}", segments.join("|")))
+            .arg("-vf")
+            .arg(format!("{filter},signalstats,metadata=print:file=-"))
+            .args(["-f", "null", "-"])
+            .output(),
+    )
+    .await
+    .expect("signalstats timed out")
+    .expect("failed to run signalstats");
+    assert!(
+        output.status.success(),
+        "signalstats failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mean = |key: &str| {
+        let values: Vec<f64> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix(key)?.parse().ok())
+            .collect();
+        assert!(!values.is_empty(), "no {key} in signalstats output");
+        values.iter().sum::<f64>() / values.len() as f64
+    };
+    SignalRangeStats {
+        min: mean("lavfi.signalstats.YMIN="),
+        low: mean("lavfi.signalstats.YLOW="),
+        avg: mean("lavfi.signalstats.YAVG="),
+        high: mean("lavfi.signalstats.YHIGH="),
+        max: mean("lavfi.signalstats.YMAX="),
+    }
+}
+
+fn probe_video_color_range(probe: &ffpipeline::probe::ProbeResult) -> Option<&str> {
+    probe.streams.iter().find_map(|s| match s {
+        ffpipeline::probe::ProbeResultStream::Video(v) => v.color_params.color_range.as_deref(),
+        _ => None,
+    })
+}
+
+async fn probe_output_color_range(test_env: &TestEnv, dir: &tempfile::TempDir) -> Option<String> {
+    let segments = find_segments(dir.path());
+    let first = segments.first().expect("no output segments");
+    let probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, first).await;
+    probe_video_color_range(&probe).map(str::to_owned)
+}
+
+async fn generate_sdr_ramp_fixture(
+    test_env: &TestEnv,
+    dir: &Path,
+    range: &str,
+    codec: &str,
+) -> PathBuf {
+    let ext = if codec == "h264" { "mp4" } else { "mkv" };
+    let path = dir.join(format!("sdr_ramp_{range}_{codec}.{ext}"));
+    let mut cmd = ersatztv_core::process::command(&test_env.ffmpeg);
+    cmd.args([
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=640x360:r=30:d=1,format=rgb24,\
+         geq=r='if(lt(X,320),128,floor((X-320)*255/319))':\
+         g='if(lt(X,320),128,floor((X-320)*255/319))':\
+         b='if(lt(X,320),128,floor((X-320)*255/319))'",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo:d=1",
+        "-vf",
+        &format!("scale=out_color_matrix=bt709:out_range={range},format=yuv420p"),
+        "-shortest",
+    ]);
+    if codec == "h264" {
+        cmd.args(["-c:v", "libx264", "-crf", "12", "-preset", "veryfast"]);
+    } else {
+        cmd.args(["-c:v", "ffv1"]);
+    }
+    cmd.args([
+        "-color_range",
+        range,
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+    ])
+    .arg(&path);
+    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .expect("fixture generation timed out")
+        .expect("failed to generate fixture");
+    assert!(
+        output.status.success(),
+        "fixture generation failed ({range}/{codec}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    path
+}
+
+fn pipeline_filter_graph(pipeline: &Pipeline) -> String {
+    let args = pipeline.args();
+    args.windows(2)
+        .filter(|w| w[0] == "-filter_complex")
+        .map(|w| &*w[1])
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn has_hw_overlay(filter_graph: &str) -> bool {
+    [
+        "overlay_vaapi",
+        "overlay_qsv",
+        "overlay_cuda",
+        "overlay_amf",
+        "overlay_videotoolbox",
+        "libplacebo=inputs=2",
+    ]
+    .iter()
+    .any(|name| filter_graph.contains(name))
+}
+
+fn main_branch_has_hwupload(filter_graph: &str, accel: Option<&HardwareAccel>) -> bool {
+    // CUDA adds a no-op `hwupload` (EnsureHwUpload) even on hardware-decoded input;
+    // a real upload is `hwupload_cuda`.
+    let needle = match accel {
+        Some(HardwareAccel::Cuda(_)) => "hwupload_cuda",
+        _ => "hwupload",
+    };
+    filter_graph
+        .split(';')
+        .find(|chain| chain.starts_with("[0:0]"))
+        .is_some_and(|chain| chain.contains(needle))
+}
+
+fn expects_sdr_hw_overlay(ffmpeg_info: &FfmpegInfo, accel: &HardwareAccel) -> bool {
+    use ffpipeline::ffmpeg_info::KnownVideoFilter;
+
+    match accel {
+        HardwareAccel::Vaapi(vaapi) => {
+            ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayVaapi)
+                && vaapi.capabilities.can_overlay()
+                && vaapi.capabilities.vpp_supports_format(&PixelFormat::Bgra)
+        }
+        HardwareAccel::Qsv(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayQsv),
+        HardwareAccel::Cuda(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda),
+        HardwareAccel::Amf(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf),
+        HardwareAccel::VideoToolbox(_) => {
+            ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayVideoToolbox)
+        }
+        HardwareAccel::Vulkan(_) => {
+            ffmpeg_info.libplacebo_imports_vulkan()
+                && ffmpeg_info.has_video_filter_option(&KnownVideoFilter::LibPlacebo, "timing")
+        }
+        HardwareAccel::Rkmpp(_) => false,
+    }
+}
+
+pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<HardwareAccel>) {
+    let fixtures_dir = tempfile::tempdir().unwrap();
+    let target_size: FrameSize = "640x360".parse().unwrap();
+
+    for range in ["tv", "pc"] {
+        for codec in ["ffv1", "h264"] {
+            let source =
+                generate_sdr_ramp_fixture(test_env, fixtures_dir.path(), range, codec).await;
+            let probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, &source).await;
+            let source_video = probe
+                .streams
+                .iter()
+                .find_map(|s| match s {
+                    ProbeResultStream::Video(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .expect("generated fixture has no video stream");
+            let input_range = probe_video_color_range(&probe);
+            assert_eq!(
+                input_range,
+                Some(range),
+                "generated fixture {range}/{codec} has unexpected color_range {input_range:?}"
+            );
+
+            let sw_dir = tempfile::tempdir().unwrap();
+            let mut sw_case = shared::transcode("", target_size, ("h264", 8), AudioFormat::Aac);
+            sw_case.params.accel = None;
+            let sw_input = build_input(&source, probe.clone(), sw_case.params.duration, None);
+            let sw_output = build_output(sw_dir.path(), sw_case.params);
+            let mut sw_pipeline =
+                generate_pipeline(&test_env.ffmpeg_info, sw_input, sw_output).unwrap();
+            sw_pipeline.optimize().unwrap();
+            let (sw_ok, sw_stderr) = run_ffmpeg_pipeline(&test_env.ffmpeg, &sw_pipeline).await;
+            assert!(
+                sw_ok,
+                "software reference failed ({range}/{codec}):\n{sw_stderr}"
+            );
+            let sw_rgb = measure_signal_stats(
+                test_env,
+                &sw_dir,
+                "crop=iw/2:ih:iw/2:0,format=rgb24,extractplanes=g",
+            )
+            .await;
+
+            let mut no_wm_y: Option<(f64, f64)> = None;
+            for with_watermark in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut test_case = if with_watermark {
+                    shared::watermark("", target_size, ("h264", 8), shared::no_alpha_watermark())
+                } else {
+                    shared::transcode("", target_size, ("h264", 8), AudioFormat::Aac)
+                };
+                test_case.params.accel = accel.clone();
+                let watermark = match test_case.params.watermark.as_ref() {
+                    Some(wm) => Some(build_watermark_input(test_env, wm).await),
+                    None => None,
+                };
+                let input =
+                    build_input(&source, probe.clone(), test_case.params.duration, watermark);
+                let output = build_output(dir.path(), test_case.params);
+                let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
+                pipeline.optimize().unwrap();
+                let fg = pipeline_filter_graph(&pipeline);
+                let main_upload = main_branch_has_hwupload(&fg, accel.as_ref());
+                let hw_overlay = has_hw_overlay(&fg);
+                let (ok, stderr) = run_ffmpeg_pipeline(&test_env.ffmpeg, &pipeline).await;
+                assert!(
+                    ok,
+                    "ffmpeg failed ({range}/{codec} wm={with_watermark}):\n{stderr}"
+                );
+
+                let out_range = probe_output_color_range(test_env, &dir).await;
+                let y = measure_signal_stats(test_env, &dir, "crop=iw/2:ih:iw/2:0").await;
+                let rgb = measure_signal_stats(
+                    test_env,
+                    &dir,
+                    "crop=iw/2:ih:iw/2:0,format=rgb24,extractplanes=g",
+                )
+                .await;
+
+                log::info!(
+                    "sdr_range {range}/{codec} wm={with_watermark} main_upload={main_upload} \
+                     hw_overlay={hw_overlay} out_range={out_range:?} \
+                     Y=[{:.1},{:.1},{:.1},{:.1},{:.1}] RGB=[{:.1},{:.1},{:.1},{:.1},{:.1}] \
+                     sw_RGB=[{:.1},{:.1},{:.1}]",
+                    y.min,
+                    y.low,
+                    y.avg,
+                    y.high,
+                    y.max,
+                    rgb.min,
+                    rgb.low,
+                    rgb.avg,
+                    rgb.high,
+                    rgb.max,
+                    sw_rgb.low,
+                    sw_rgb.avg,
+                    sw_rgb.high,
+                );
+
+                assert!(
+                    (rgb.low - sw_rgb.low).abs() <= 4.0
+                        && (rgb.avg - sw_rgb.avg).abs() <= 4.0
+                        && (rgb.high - sw_rgb.high).abs() <= 4.0,
+                    "displayed RGB drifted ({range}/{codec} wm={with_watermark}, \
+                     out_range={out_range:?}): RGB low/avg/high={:.1}/{:.1}/{:.1} vs \
+                     sw {:.1}/{:.1}/{:.1} (raw Y low/high={:.1}/{:.1})",
+                    rgb.low,
+                    rgb.avg,
+                    rgb.high,
+                    sw_rgb.low,
+                    sw_rgb.avg,
+                    sw_rgb.high,
+                    y.low,
+                    y.high,
+                );
+
+                // untagged means tv
+                if out_range.as_deref() == Some("pc") {
+                    assert!(
+                        (y.low - 24.0).abs() <= 5.0 && (y.high - 229.0).abs() <= 5.0,
+                        "pc-tagged output has non-full luma ({range}/{codec} wm={with_watermark}): \
+                         Y low/high={:.1}/{:.1}",
+                        y.low,
+                        y.high,
+                    );
+                } else {
+                    assert!(
+                        (y.low - 37.0).abs() <= 5.0 && (y.high - 213.0).abs() <= 5.0,
+                        "tv-tagged output has non-limited luma ({range}/{codec} wm={with_watermark}, \
+                         out_range={out_range:?}): Y low/high={:.1}/{:.1}",
+                        y.low,
+                        y.high,
+                    );
+                }
+
+                if range == "tv" {
+                    assert_ne!(
+                        out_range.as_deref(),
+                        Some("pc"),
+                        "tv input was tagged pc ({codec} wm={with_watermark})"
+                    );
+                    if let Some((base_low, base_high)) = no_wm_y {
+                        assert!(
+                            (y.low - base_low).abs() <= 3.0 && (y.high - base_high).abs() <= 3.0,
+                            "watermark shifted tv luma ({codec}): low {base_low:.1} -> {:.1}, \
+                             high {base_high:.1} -> {:.1}",
+                            y.low,
+                            y.high,
+                        );
+                    } else {
+                        no_wm_y = Some((y.low, y.high));
+                    }
+                }
+
+                let Some(accel) = accel.as_ref() else {
+                    continue;
+                };
+                let expect_hw_overlay =
+                    with_watermark && expects_sdr_hw_overlay(&test_env.ffmpeg_info, accel);
+                if expect_hw_overlay {
+                    assert!(
+                        hw_overlay,
+                        "expected hardware overlay ({range}/{codec}): {fg}"
+                    );
+                    if codec == "ffv1" {
+                        assert!(
+                            main_upload,
+                            "expected main hwupload for ffv1 with hardware overlay: {fg}"
+                        );
+                    }
+                }
+                if codec == "h264"
+                    && accel
+                        .make_decoder(&test_env.ffmpeg_info, &source_video)
+                        .is_some()
+                {
+                    assert!(
+                        !main_upload,
+                        "expected hardware-resident h264 without main hwupload \
+                         ({range} wm={with_watermark}): {fg}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Unlike the channel, a render failure fails the test.
