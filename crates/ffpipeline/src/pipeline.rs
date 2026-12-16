@@ -583,6 +583,9 @@ pub enum PipelineInput {
         path: String,
         seek: Duration,
         canvas_size: Option<FrameSize>,
+        own_input: bool,
+        /// A second demuxer of this file can be reopened safely and keeps the video's start time.
+        own_input_keeps_sync: bool,
     },
     Graphics {
         input: GraphicsInput,
@@ -715,6 +718,26 @@ impl Pipeline {
                 )));
             }
             _ => {}
+        }
+
+        if copy_decisions.video != Some(CopyDecision::Copy)
+            && let Some(HardwareAccel::Qsv(qsv)) = &final_output_settings.accel
+        {
+            let has_loudnorm = final_output_settings.audio.transcode.loudness.is_some();
+            // includes lavfi silence: any separate audio input hits 0031's
+            // 301-frame sync-queue pile-up
+            let distinct_audio_input = input_settings.audio_input.probe_result.path
+                != input_settings.video_input.probe_result.path;
+            if let Some(reason) = qsv_software_fallback_reason(
+                ffmpeg_info,
+                qsv,
+                audio_codec == AudioCodec::Copy,
+                has_loudnorm,
+                distinct_audio_input,
+            ) {
+                log::debug!("falling back to software pipeline for {reason}");
+                final_output_settings.accel = None;
+            }
         }
 
         // TODO: add target profile to config
@@ -1021,12 +1044,24 @@ impl Pipeline {
                 input: subtitle_input,
                 size,
             }) => {
+                let subtitle_seek = if subtitle_input.probe_result.path
+                    == input_settings.video_input.probe_result.path
+                {
+                    video_seek
+                } else {
+                    subtitle_input.in_point
+                };
                 inputs.push(PipelineInput::Subtitle {
                     input_source: subtitle_input.input_source.to_owned(),
                     index: subtitle_stream.stream_index,
                     path: subtitle_input.probe_result.path.to_owned(),
-                    seek: subtitle_input.in_point,
+                    seek: subtitle_seek,
                     canvas_size: unknown_pgs_canvas_size(subtitle_stream),
+                    own_input: false,
+                    own_input_keeps_sync: can_reopen_input(
+                        &subtitle_input.input_source,
+                        subtitle_input.probe_result.format_name.as_deref(),
+                    ),
                 });
 
                 let secondary_initial_state = FrameState {
@@ -1562,6 +1597,14 @@ impl Pipeline {
             }
         }
 
+        if self.subtitle_needs_own_input() {
+            for input in &mut self.inputs {
+                if let PipelineInput::Subtitle { own_input, .. } = input {
+                    *own_input = true;
+                }
+            }
+        }
+
         if self.shortest_needs_small_buffer() {
             for option in &mut self.output_options {
                 if let OutputOption::Shortest(buffer) = option {
@@ -1619,6 +1662,14 @@ impl Pipeline {
     /// and uses up a fixed qsv pool (runtime < 2.9). Audio is late when loudnorm holds back ~3 s
     /// behind a slow canvas, or when the file stores it seconds after the video (some ASF).
     fn audio_needs_own_input(&self) -> bool {
+        if !self
+            .ffmpeg_info
+            .capabilities()
+            .shortest_schedules_separate_inputs
+        {
+            return false;
+        }
+
         // rkmpp tests time out with loudnorm
         if let Some(HardwareAccel::Rkmpp(_)) = &self.accel
             && self.has_loudnorm()
@@ -1686,6 +1737,49 @@ impl Pipeline {
         });
 
         qsv.capabilities.requires_fixed_pool() && self.has_loudnorm() && !audio_own_input
+    }
+
+    /// Without 0007/0017, sparse bitmap subtitles stall `-readrate` and cause `sub2video` heartbeat
+    /// bursts. A second, unpaced input of a local, continuous file avoids both.
+    fn subtitle_needs_own_input(&self) -> bool {
+        if self
+            .ffmpeg_info
+            .capabilities()
+            .paced_input_handles_sparse_subtitles
+        {
+            return false;
+        }
+
+        let Some(video_path) = self.inputs.iter().find_map(|i| match i {
+            PipelineInput::Video { path, .. } => Some(path.as_str()),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        let Some((sub_path, keeps_sync)) = self.inputs.iter().find_map(|i| match i {
+            PipelineInput::Subtitle {
+                path,
+                own_input_keeps_sync,
+                ..
+            } => Some((path.as_str(), *own_input_keeps_sync)),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        if sub_path != video_path {
+            return false;
+        }
+
+        if !keeps_sync {
+            log::debug!(
+                "keeping embedded bitmap subtitle on shared input for non-local or discontinuous source '{sub_path}'"
+            );
+            return false;
+        }
+
+        true
     }
 
     fn has_loudnorm(&self) -> bool {
@@ -1828,13 +1922,13 @@ impl Pipeline {
             _ => None,
         });
 
-        // the subtitle can share the video's `-i`
-        let mut subtitle_canvas_args: Option<(&str, ArgVec)> =
+        let mut shared_subtitle_canvas_args: Option<(&str, ArgVec)> =
             self.inputs.iter().find_map(|i| match i {
                 PipelineInput::Subtitle {
                     index,
                     path,
                     canvas_size: Some(size),
+                    own_input: false,
                     ..
                 } => Some((
                     path.as_str(),
@@ -1890,7 +1984,7 @@ impl Pipeline {
                     result.extend(input_source.args_for_input());
 
                     if let Some((_, canvas_args)) =
-                        subtitle_canvas_args.take_if(|(p, _)| *p == path.as_str())
+                        shared_subtitle_canvas_args.take_if(|(p, _)| *p == path.as_str())
                     {
                         result.extend(canvas_args);
                     }
@@ -1926,7 +2020,7 @@ impl Pipeline {
                             result.extend(input_source.args_for_input());
 
                             if let Some((_, canvas_args)) =
-                                subtitle_canvas_args.take_if(|(p, _)| *p == path.as_str())
+                                shared_subtitle_canvas_args.take_if(|(p, _)| *p == path.as_str())
                             {
                                 result.extend(canvas_args);
                             }
@@ -1943,26 +2037,44 @@ impl Pipeline {
                     index,
                     path,
                     seek,
+                    canvas_size,
+                    own_input,
                     ..
                 } => {
-                    if !input_paths.contains(&path.as_str()) {
-                        input_paths.push(path.as_str());
+                    let shared_index = input_paths
+                        .iter()
+                        .position(|p| p == path)
+                        .filter(|_| !own_input);
 
-                        if !seek.is_zero() {
-                            result.extend(args!["-ss", format!("{}ms", seek.as_millis())]);
+                    let subtitle_input_index = match shared_index {
+                        Some(shared_index) => shared_index,
+                        None => {
+                            input_paths.push(path.as_str());
+
+                            if !seek.is_zero() {
+                                // no video heartbeats here, so accurate seek's trim drops cues
+                                // that began before -ss
+                                result.extend(args![
+                                    "-noaccurate_seek",
+                                    "-ss",
+                                    format!("{}ms", seek.as_millis())
+                                ]);
+                            }
+
+                            result.extend(input_source.args_for_input());
+
+                            if let Some(size) = canvas_size {
+                                result.extend(args![
+                                    format!("-canvas_size:{index}"),
+                                    format!("{}x{}", size.width, size.height)
+                                ]);
+                            }
+
+                            result.extend(args!["-i", path.to_owned()]);
+
+                            input_paths.len() - 1
                         }
-
-                        result.extend(input_source.args_for_input());
-
-                        if let Some((_, canvas_args)) = subtitle_canvas_args.take() {
-                            result.extend(canvas_args);
-                        }
-
-                        result.extend(args!["-i", path.to_owned()]);
-                    }
-
-                    let subtitle_input_index =
-                        input_paths.iter().position(|p| p == path).unwrap_or(0);
+                    };
                     subtitle_label = Some(format!("{}:{}", subtitle_input_index, index));
                 }
                 PipelineInput::Graphics {
@@ -2111,6 +2223,28 @@ fn copy_decisions(
     }
 }
 
+pub(crate) fn qsv_software_fallback_reason(
+    ffmpeg_info: &FfmpegInfo,
+    qsv: &crate::accel::qsv::Qsv,
+    audio_copy: bool,
+    has_loudnorm: bool,
+    distinct_audio_input: bool,
+) -> Option<&'static str> {
+    // Without 0031, -shortest queues ~94 frames (loudnorm) or ~301 (separate inputs), exhausting
+    // a fixed QSV pool (< 2.9).
+    if !ffmpeg_info
+        .capabilities()
+        .shortest_schedules_separate_inputs
+        && !audio_copy
+        && qsv.capabilities.requires_fixed_pool()
+        && (has_loudnorm || distinct_audio_input)
+    {
+        return Some("fixed-pool QSV without sync-queue head scheduling");
+    }
+
+    None
+}
+
 /// Lets the caller prepare a copy (keyframe seek) before building the pipeline.
 pub fn predict_copy_decisions(
     input_settings: &InputSettings,
@@ -2138,6 +2272,10 @@ pub fn generate_pipeline(
     output_settings: OutputSettings,
 ) -> Result<Pipeline, FFPipelineError> {
     Pipeline::full(ffmpeg_info, input_settings, output_settings)
+}
+
+fn can_reopen_input(source: &InputSource, format_name: Option<&str>) -> bool {
+    matches!(source, InputSource::Local(_)) && own_input_keeps_sync(format_name)
 }
 
 /// For AVFMT_TS_DISCONT formats, ffmpeg starts the input at its earliest used stream, so an
@@ -2485,8 +2623,9 @@ mod tests {
     }
 
     fn canvas_size_args(input: InputSettings) -> Vec<(String, Vec<String>)> {
-        let mut pipeline =
-            Pipeline::full(&FfmpegInfo::software_defaults(), input, stereo_output()).unwrap();
+        let info = FfmpegInfo::software_defaults()
+            .with_capabilities(crate::ffmpeg_info::FfmpegCapabilities::all());
+        let mut pipeline = Pipeline::full(&info, input, stereo_output()).unwrap();
         pipeline.optimize().unwrap();
         args_by_input(&pipeline.args())
             .into_iter()
@@ -3067,6 +3206,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ..FfmpegInfo::software_defaults()
+                .with_capabilities(crate::ffmpeg_info::FfmpegCapabilities::all())
         };
         let mut pipeline = Pipeline::full(&ffmpeg_info, input, output).unwrap();
         pipeline.optimize().unwrap();
@@ -4176,5 +4316,229 @@ mod tests {
             matches!(err, FFPipelineError::MissingFfmpegDependency(ref m) if m.contains("libx264")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn embedded_bitmap_subtitle_isolates_on_conservative_build_for_paced_and_unpaced() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+
+        for realtime in [true, false] {
+            let mut input = multichannel_ac3_input("main.mkv");
+            input.video_input.in_point = Duration::from_millis(5_000);
+            input.audio_input.in_point = Duration::from_millis(5_000);
+            let mut sub = image_subtitle_input("main.mkv", "hdmv_pgs_subtitle", None);
+            sub.probe_result.format_name = Some(String::from("matroska,webm"));
+            sub.in_point = Duration::from_millis(5_000);
+            input.subtitle_input = Some(sub);
+
+            let mut output = stereo_output();
+            output.realtime = realtime;
+
+            let conservative = FfmpegInfo::software_defaults()
+                .with_capabilities(FfmpegCapabilities::conservative());
+            let mut pipeline = Pipeline::full(&conservative, input, output).unwrap();
+            pipeline.optimize().unwrap();
+            let args = pipeline.args();
+            let by_input = args_by_input(&args);
+            assert_eq!(by_input.len(), 2, "realtime={realtime}: {args:?}");
+            assert_eq!(by_input[0].0, "main.mkv");
+            assert_eq!(by_input[1].0, "main.mkv");
+            assert_eq!(
+                by_input[0].1.iter().any(|a| a == "-readrate"),
+                realtime,
+                "realtime={realtime}: {by_input:?}"
+            );
+            assert!(
+                !by_input[1].1.iter().any(|a| a == "-readrate"),
+                "subtitle input must not be throttled: {by_input:?}"
+            );
+            assert!(
+                !by_input[0].1.iter().any(|a| a == "-canvas_size:7"),
+                "canvas_size must bind to subtitle input: {by_input:?}"
+            );
+            assert!(
+                by_input[1]
+                    .1
+                    .windows(2)
+                    .any(|w| w == ["-canvas_size:7", "1920x1080"]),
+                "canvas_size missing on subtitle input: {by_input:?}"
+            );
+            assert!(
+                by_input[1].1.iter().any(|a| a == "-noaccurate_seek"),
+                "standalone subtitle seek needs -noaccurate_seek: {by_input:?}"
+            );
+            assert_eq!(
+                input_seeks(&args),
+                vec![
+                    ("main.mkv".to_owned(), Some("5000ms".to_owned())),
+                    ("main.mkv".to_owned(), Some("5000ms".to_owned())),
+                ]
+            );
+            let fc = filter_complex(&args);
+            assert!(fc.contains("[1:7]"), "expected [1:7] in {fc}");
+        }
+
+        let mut input = multichannel_ac3_input("main.mkv");
+        let mut sub = image_subtitle_input("main.mkv", "hdmv_pgs_subtitle", None);
+        sub.probe_result.format_name = Some(String::from("matroska,webm"));
+        input.subtitle_input = Some(sub);
+        let mut output = stereo_output();
+        output.realtime = true;
+
+        let pinned = FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::all());
+        let mut pipeline = Pipeline::full(&pinned, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        let by_input = args_by_input(&args);
+        assert_eq!(by_input.len(), 1, "{args:?}");
+        assert!(
+            by_input[0]
+                .1
+                .windows(2)
+                .any(|w| w == ["-canvas_size:7", "1920x1080"]),
+            "{by_input:?}"
+        );
+        assert!(filter_complex(&args).contains("[0:7]"), "{args:?}");
+    }
+
+    #[test]
+    fn embedded_bitmap_subtitle_stays_shared_for_remote_or_discontinuous_sources() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+        use crate::input::{HttpInputOptions, HttpInputSource};
+
+        let conservative =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+
+        let mut ts_input = multichannel_ac3_input("main.ts");
+        let mut ts_sub = image_subtitle_input("main.ts", "hdmv_pgs_subtitle", None);
+        ts_sub.probe_result.format_name = Some(String::from("mpegts"));
+        ts_input.subtitle_input = Some(ts_sub);
+        let mut output = stereo_output();
+        output.realtime = true;
+        let mut pipeline = Pipeline::full(&conservative, ts_input, output).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(args_by_input(&pipeline.args()).len(), 1);
+        assert!(filter_complex(&pipeline.args()).contains("[0:7]"));
+
+        let http_source = InputSource::Http(HttpInputSource {
+            uri: String::from("http://example.invalid/main.mkv"),
+            options: HttpInputOptions::default(),
+        });
+        let mut http_input = multichannel_ac3_input("http://example.invalid/main.mkv");
+        http_input.video_input.input_source = http_source.clone();
+        http_input.audio_input.input_source = http_source.clone();
+        let mut http_sub =
+            image_subtitle_input("http://example.invalid/main.mkv", "hdmv_pgs_subtitle", None);
+        http_sub.input_source = http_source;
+        http_sub.probe_result.format_name = Some(String::from("matroska,webm"));
+        http_input.subtitle_input = Some(http_sub);
+        let mut output = stereo_output();
+        output.realtime = true;
+        let mut pipeline = Pipeline::full(&conservative, http_input, output).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(args_by_input(&pipeline.args()).len(), 1);
+        assert!(filter_complex(&pipeline.args()).contains("[0:7]"));
+    }
+
+    #[test]
+    fn conservative_fixed_qsv_falls_back_to_software_for_loudnorm_and_distinct_audio() {
+        use crate::ffmpeg_info::{
+            FfmpegCapabilities, KnownEncoder, KnownHardwareAccel, KnownVideoFilter,
+        };
+
+        let mut qsv_conservative =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+        qsv_conservative
+            .hwaccels
+            .insert(KnownHardwareAccel::Qsv.to_string());
+        qsv_conservative
+            .encoders
+            .insert(KnownEncoder::H264Qsv.to_string());
+        qsv_conservative
+            .video_filters
+            .insert(KnownVideoFilter::OverlayQsv.to_string());
+
+        let fixed_qsv = || {
+            let mut qsv = qsv_with_runtime((1, 35));
+            if let HardwareAccel::Qsv(ref mut q) = qsv {
+                q.capabilities
+                    .supported_encoders
+                    .insert(VideoFormat::H264, vec![8]);
+            }
+            qsv
+        };
+
+        let mut input = multichannel_ac3_input("main.mkv");
+        input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
+        let mut output = stereo_output();
+        output.audio.transcode.loudness =
+            Some(crate::output_settings::AudioLoudnessSettings::default());
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&qsv_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+        assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
+        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+
+        let input = separate_audio_input(
+            InputSource::Local(crate::input::LocalInputSource {
+                path: String::from("song.flac"),
+            }),
+            Duration::ZERO,
+        );
+        let mut output = stereo_output();
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&qsv_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+        assert_eq!(args_by_input(&args).len(), 2, "{args:?}");
+        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+
+        let mut silent_input = multichannel_ac3_input("silent.mkv");
+        silent_input
+            .audio_input
+            .probe_result
+            .streams
+            .retain(|s| !matches!(s, ProbeResultStream::Audio(_)));
+        let mut output = stereo_output();
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&qsv_conservative, silent_input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
+        assert_eq!(args_by_input(&args).len(), 2, "{args:?}");
+        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+
+        let mut input = multichannel_ac3_input("main.mkv");
+        input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
+        let mut output = stereo_output();
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&qsv_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
+        assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
+        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+
+        let mut dyn_qsv = qsv_with_runtime((2, 9));
+        if let HardwareAccel::Qsv(ref mut q) = dyn_qsv {
+            q.capabilities
+                .supported_encoders
+                .insert(VideoFormat::H264, vec![8]);
+        }
+        let mut input = multichannel_ac3_input("main.mkv");
+        input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
+        let mut output = stereo_output();
+        output.audio.transcode.loudness =
+            Some(crate::output_settings::AudioLoudnessSettings::default());
+        output.accel = Some(dyn_qsv);
+        let mut pipeline = Pipeline::full(&qsv_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        let args = pipeline.args();
+        assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
+        assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
+        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
     }
 }

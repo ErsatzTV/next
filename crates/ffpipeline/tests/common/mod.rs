@@ -149,9 +149,15 @@ pub async fn test_env() -> Option<&'static TestEnv> {
                 .unwrap_or_default();
 
             let (ffmpeg, ffprobe) = find_binaries().expect("ffmpeg/ffprobe not found");
-            let ffmpeg_info = FfmpegInfo::load_all_filter_options(&ffmpeg, &disabled_filters, &[])
-                .await
-                .expect("failed to load ffmpeg info");
+            let mut ffmpeg_info =
+                FfmpegInfo::load_all_filter_options(&ffmpeg, &disabled_filters, &[])
+                    .await
+                    .expect("failed to load ffmpeg info");
+            if let Ok(raw) = std::env::var("ETV_TEST_FFMPEG_CAPABILITIES") {
+                let override_caps = parse_test_capabilities_override(&raw);
+                log::info!("ETV_TEST_FFMPEG_CAPABILITIES={raw:?} active");
+                ffmpeg_info = ffmpeg_info.with_capabilities(override_caps);
+            }
             Some(TestEnv {
                 ffmpeg,
                 ffprobe,
@@ -161,6 +167,29 @@ pub async fn test_env() -> Option<&'static TestEnv> {
         })
         .await
         .as_ref()
+}
+
+fn parse_test_capabilities_override(raw: &str) -> ffpipeline::ffmpeg_info::FfmpegCapabilities {
+    use ffpipeline::ffmpeg_info::FfmpegCapabilities;
+
+    let trimmed = raw.trim();
+    match trimmed {
+        "all" => FfmpegCapabilities::all(),
+        "conservative" | "none" => FfmpegCapabilities::conservative(),
+        _ => {
+            let names: Vec<&str> = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let (caps, unknown) = FfmpegCapabilities::from_names(names);
+            assert!(
+                unknown.is_empty(),
+                "ETV_TEST_FFMPEG_CAPABILITIES contains unknown capability names: {unknown:?}"
+            );
+            caps
+        }
+    }
 }
 
 /// Each hardware suite is its own test binary, so one cached accel per process is enough.
@@ -247,6 +276,8 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
         let path = fixture_path(subtitle_fixture);
         let probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, &path).await;
         let mut subtitle_input = local_input(&path, probe, duration);
+        subtitle_input.in_point += in_point;
+        subtitle_input.out_point += in_point;
         // embedded tracks are only selected by index
         if subtitle_fixture == test_case.fixture_name {
             subtitle_input.stream_index = test_case.subtitle_stream.or_else(|| {
