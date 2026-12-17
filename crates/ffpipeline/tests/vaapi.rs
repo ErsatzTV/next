@@ -181,6 +181,7 @@ async fn pad_tonemap_libplacebo(
     );
     test_case.params.disabled_filters = vec!["pad_vaapi", "pad_opencl"];
     if let Some((env, vaapi, args)) = run_vaapi_test_case(test_case).await
+        && env.ffmpeg_info.capabilities().vaapi_libplacebo_tonemap_safe
         && vaapi
             .vulkan_capabilities
             .as_ref()
@@ -235,7 +236,8 @@ async fn tonemap_path(
 
     let capable = match path {
         "libplacebo" => {
-            vf.1 == 8
+            info.capabilities().vaapi_libplacebo_tonemap_safe
+                && vf.1 == 8
                 && vaapi
                     .vulkan_capabilities
                     .as_ref()

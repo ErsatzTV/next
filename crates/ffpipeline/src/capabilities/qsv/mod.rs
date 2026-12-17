@@ -45,6 +45,31 @@ pub struct QsvCapabilities {
     pub(crate) runtime_api: Option<(u16, u16)>,
 }
 
+impl QsvCapabilities {
+    #[doc(hidden)]
+    pub fn test_with_encoders(
+        supported_encoders: HashMap<VideoFormat, Vec<u8>>,
+        runtime_api: Option<(u16, u16)>,
+    ) -> Self {
+        Self {
+            supported_decoders: Default::default(),
+            supported_encoders,
+            upload_formats: Default::default(),
+            convert_pairs: Default::default(),
+            vpp_filters: Default::default(),
+            rotation_formats: Default::default(),
+            composite_pairs: Default::default(),
+            runtime_api,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_test_decoders(mut self, supported_decoders: HashMap<VideoFormat, Vec<u8>>) -> Self {
+        self.supported_decoders = supported_decoders;
+        self
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct QsvFourCC(pub(crate) u32);
 

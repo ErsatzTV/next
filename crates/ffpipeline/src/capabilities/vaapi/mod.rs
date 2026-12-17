@@ -209,6 +209,11 @@ impl VaapiCapabilities {
         self.amd_encode_engine
     }
 
+    pub fn is_mesa_radeonsi(&self) -> bool {
+        self.vendor.starts_with("Mesa Gallium driver")
+            && (self.vendor.contains("radeonsi") || self.amd_encode_engine.is_some())
+    }
+
     pub fn pci_device_id(&self) -> Option<u32> {
         self.pci_device_id
     }

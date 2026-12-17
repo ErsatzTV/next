@@ -2149,6 +2149,7 @@ pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<Hard
                 let software_fallback = expected_software_fallback(
                     &test_env.ffmpeg_info,
                     accel,
+                    &source_video,
                     false,
                     has_loudnorm,
                     distinct_audio_input,
@@ -2698,10 +2699,11 @@ fn expected_hw_decode(
             }
             accel.can_decode_stream(source)
         }
-        HardwareAccel::Cuda(_)
-        | HardwareAccel::Qsv(_)
-        | HardwareAccel::Vaapi(_)
-        | HardwareAccel::Vulkan(_) => {
+        HardwareAccel::Qsv(_) => {
+            caps.qsv_decode_reliable
+                && accel.can_decode(&source.codec, &source.profile, &pixel_format)
+        }
+        HardwareAccel::Cuda(_) | HardwareAccel::Vaapi(_) | HardwareAccel::Vulkan(_) => {
             accel.can_decode(&source.codec, &source.profile, &pixel_format)
         }
     }
@@ -2710,19 +2712,24 @@ fn expected_hw_decode(
 fn expected_software_fallback(
     ffmpeg_info: &FfmpegInfo,
     accel: &HardwareAccel,
+    source: &ProbeResultVideoStream,
     audio_copied: bool,
     has_loudnorm: bool,
     distinct_audio_input: bool,
 ) -> bool {
+    let caps = ffmpeg_info.capabilities();
     let HardwareAccel::Qsv(qsv) = accel else {
         return false;
     };
-    !ffmpeg_info
-        .capabilities()
-        .shortest_schedules_separate_inputs
+    let windows_fixed_pool = cfg!(target_os = "windows")
+        && !caps.qsv_fixed_pool_d3d11_reliable
+        && qsv.capabilities.requires_fixed_pool();
+    let shortest_fixed_pool = !caps.shortest_schedules_separate_inputs
         && !audio_copied
         && qsv.capabilities.requires_fixed_pool()
-        && (has_loudnorm || distinct_audio_input)
+        && (has_loudnorm || distinct_audio_input);
+    let qsv_mpeg2 = source.codec == "mpeg2video" && !expected_hw_decode(ffmpeg_info, accel, source);
+    windows_fixed_pool || shortest_fixed_pool || qsv_mpeg2
 }
 
 fn expected_encoder(
@@ -2758,6 +2765,12 @@ fn expected_encoder(
         (HardwareAccel::Rkmpp(_), EncodeFormat::H264) if bit_depth == 8 => Some("h264_rkmpp"),
         (HardwareAccel::Rkmpp(_), EncodeFormat::Hevc) if bit_depth == 8 => Some("hevc_rkmpp"),
         (HardwareAccel::Vaapi(_), EncodeFormat::H264) => Some("h264_vaapi"),
+        (HardwareAccel::Vaapi(vaapi), EncodeFormat::Hevc)
+            if !ffmpeg_info.capabilities().vaapi_hevc_surface_alignment
+                && vaapi.capabilities.is_mesa_radeonsi() =>
+        {
+            None
+        }
         (HardwareAccel::Vaapi(_), EncodeFormat::Hevc) => Some("hevc_vaapi"),
         (HardwareAccel::Vaapi(_), EncodeFormat::Mpeg2Video) => Some("mpeg2_vaapi"),
         (HardwareAccel::VideoToolbox(_), EncodeFormat::H264) => Some("h264_videotoolbox"),
@@ -2809,6 +2822,7 @@ pub fn assert_accel_usage(
     let expect_software_fallback = expected_software_fallback(
         ffmpeg_info,
         accel,
+        source,
         audio_copied,
         has_loudnorm,
         distinct_audio_input,
@@ -2888,6 +2902,12 @@ pub fn assert_accel_usage(
                 assert!(
                     !filter_graph.contains("overlay_cuda"),
                     "conservative CUDA pipeline should not use overlay_cuda: {filter_graph}"
+                );
+            }
+            HardwareAccel::Vaapi(_) if !caps.vaapi_libplacebo_tonemap_safe && source_is_hdr => {
+                assert!(
+                    !filter_graph.contains("libplacebo"),
+                    "conservative VAAPI HDR pipeline should not use libplacebo: {filter_graph}"
                 );
             }
             HardwareAccel::Vulkan(vulkan) if hw_decode => {

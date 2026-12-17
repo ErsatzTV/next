@@ -194,9 +194,14 @@ impl HwAccel for Qsv {
 
     fn make_decoder(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         video_stream: &ProbeResultVideoStream,
     ) -> Option<HwDecoder> {
+        if !ffmpeg_info.capabilities().qsv_decode_reliable {
+            log::debug!("falling back from QSV decode to software on conservative FFmpeg build");
+            return None;
+        }
+
         if self.can_decode(
             &video_stream.codec,
             &video_stream.profile,
@@ -873,5 +878,41 @@ mod tests {
             scale.as_arg().as_deref(),
             Some("vpp_qsv=w=1440:h=1080,setsar=1")
         );
+    }
+
+    #[test]
+    fn conservative_build_disables_qsv_decode() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+        use crate::probe::{CodecType, ProbeResultColorParams};
+
+        let mut qsv = make_qsv();
+        qsv.capabilities
+            .supported_decoders
+            .insert(VideoFormat::H264, vec![8]);
+        let stream = ProbeResultVideoStream {
+            stream_index: 0,
+            codec: String::from("h264"),
+            codec_type: CodecType::Video,
+            dv_profile: None,
+            profile: String::from("high"),
+            height: Some(1080),
+            width: Some(1920),
+            frame_rate: Default::default(),
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            pix_fmt: String::from("yuv420p"),
+            color_params: ProbeResultColorParams::default(),
+            field_order: None,
+            rotation: None,
+        };
+
+        let conservative = FfmpegInfo::default();
+        let pinned = FfmpegInfo {
+            capabilities: FfmpegCapabilities::all(),
+            ..Default::default()
+        };
+
+        assert!(qsv.make_decoder(&conservative, &stream).is_none());
+        assert!(qsv.make_decoder(&pinned, &stream).is_some());
     }
 }
