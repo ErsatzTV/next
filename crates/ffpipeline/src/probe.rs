@@ -1309,34 +1309,25 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_stream_frame_metadata_distinguishes_outcomes_and_handles_in_point() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let write_stub = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
+        let stub = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/stubs")
+                .join(name)
         };
 
-        let source = InputSource::Local(LocalInputSource {
-            path: String::from("/tmp/video.mkv"),
-        });
-
+        let dir = tempfile::tempdir().unwrap();
         let args_log = dir.path().join("args.log");
-        let positive = write_stub(
-            "ffprobe-pos",
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"streams\":[{{\"closed_captions\":1,\"refs\":16}}]}}'\n",
-                args_log.display()
-            ),
-        );
+        let positive_source = InputSource::Local(LocalInputSource {
+            path: args_log.to_string_lossy().into_owned(),
+        });
+        let positive = stub("ffprobe-pos.sh");
         let deps = ProbeDeps {
             ffprobe_path: &positive,
             ffmpeg_path: &positive,
         };
         assert_eq!(
-            probe_stream_frame_metadata(&deps, &source, 2, Duration::from_millis(12_500)).await,
+            probe_stream_frame_metadata(&deps, &positive_source, 2, Duration::from_millis(12_500))
+                .await,
             FrameMetadataProbeOutcome::Probed(StreamFrameMetadata {
                 closed_captions: Some(true),
                 refs: Some(16),
@@ -1346,10 +1337,11 @@ mod tests {
         assert!(logged.contains("%+#60,12.500%+#60"), "{logged}");
         assert!(logged.contains("-select_streams\n2\n"), "{logged}");
 
-        let negative = write_stub(
-            "ffprobe-neg",
-            "#!/bin/sh\necho '{\"streams\":[{\"closed_captions\":0,\"refs\":4}]}'\n",
-        );
+        let source = InputSource::Local(LocalInputSource {
+            path: String::from("/tmp/video.mkv"),
+        });
+
+        let negative = stub("ffprobe-neg.sh");
         let deps = ProbeDeps {
             ffprobe_path: &negative,
             ffmpeg_path: &negative,
@@ -1362,7 +1354,7 @@ mod tests {
             })
         );
 
-        let absent = write_stub("ffprobe-absent", "#!/bin/sh\necho '{\"streams\":[{}]}'\n");
+        let absent = stub("ffprobe-absent.sh");
         let deps = ProbeDeps {
             ffprobe_path: &absent,
             ffmpeg_path: &absent,
@@ -1375,10 +1367,7 @@ mod tests {
             })
         );
 
-        let unsupported = write_stub(
-            "ffprobe-old",
-            "#!/bin/sh\necho \"Unrecognized option 'analyze_frames'.\" >&2\nexit 1\n",
-        );
+        let unsupported = stub("ffprobe-old.sh");
         let deps = ProbeDeps {
             ffprobe_path: &unsupported,
             ffmpeg_path: &unsupported,
@@ -1388,10 +1377,7 @@ mod tests {
             FrameMetadataProbeOutcome::Unsupported
         );
 
-        let media_err = write_stub(
-            "ffprobe-err",
-            "#!/bin/sh\necho 'Invalid data found when processing input' >&2\nexit 1\n",
-        );
+        let media_err = stub("ffprobe-err.sh");
         let deps = ProbeDeps {
             ffprobe_path: &media_err,
             ffmpeg_path: &media_err,
@@ -1401,7 +1387,7 @@ mod tests {
             FrameMetadataProbeOutcome::Failed
         );
 
-        let slow = write_stub("ffprobe-slow", "#!/bin/sh\nsleep 2\n");
+        let slow = stub("ffprobe-slow.sh");
         let deps = ProbeDeps {
             ffprobe_path: &slow,
             ffmpeg_path: &slow,
