@@ -139,13 +139,13 @@ fn probe_without_ffmpeg_hwaccels() {
 
 #[cfg(unix)]
 #[test]
-fn probe_9_1_2_bridge_reports_full_profile_and_no_limitations() {
+fn probe_9_1_2_bridge_reports_partial_profile_and_no_limitations() {
     let dir = tempfile::tempdir().unwrap();
     let pin = FfmpegInfo::pinned();
     let ffmpeg = fake_ffmpeg(dir.path(), "n9.1-etv.2");
 
     let runtime = run_probe(&["--ffmpeg".as_ref(), ffmpeg.as_os_str()]);
-    assert_eq!(runtime.ffmpeg.profile, FfmpegProfile::Full);
+    assert_eq!(runtime.ffmpeg.profile, FfmpegProfile::Partial);
     assert_eq!(runtime.ffmpeg.recommended_version, pin.tag);
     assert_eq!(runtime.ffmpeg.recommended_url, pin.url);
     assert!(runtime.ffmpeg.limitations.is_empty());
@@ -169,6 +169,27 @@ fn probe_self_reported_capabilities_reports_full_and_partial_independently_of_pi
     assert_eq!(full_runtime.ffmpeg.recommended_version, pin.tag);
     assert_eq!(full_runtime.ffmpeg.recommended_url, pin.url);
     assert!(full_runtime.ffmpeg.limitations.is_empty());
+
+    let pre_0054_dir = tempfile::tempdir().unwrap();
+    let pre_0054_names: Vec<&str> = FfmpegCapabilities::ALL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| *name != "shortest_video_early_release")
+        .collect();
+    assert_eq!(pre_0054_names.len(), 18);
+    let pre_0054_json = json!({
+        "schema_version": 1,
+        "capabilities": pre_0054_names,
+    })
+    .to_string();
+    let pre_0054_ffmpeg = fake_ffmpeg_with_capabilities(
+        pre_0054_dir.path(),
+        "n9.1-etv.dev.cafebabe",
+        Some(&pre_0054_json),
+    );
+    let pre_0054_runtime = run_probe(&["--ffmpeg".as_ref(), pre_0054_ffmpeg.as_os_str()]);
+    assert_eq!(pre_0054_runtime.ffmpeg.profile, FfmpegProfile::Partial);
+    assert!(pre_0054_runtime.ffmpeg.limitations.is_empty());
 
     let partial_dir = tempfile::tempdir().unwrap();
     let partial_json = json!({

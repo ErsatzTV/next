@@ -14,6 +14,7 @@ use crate::probe::{
     CodecType, ProbeResult, ProbeResultAudioStream, ProbeResultStream, ProbeResultVideoStream,
 };
 
+#[derive(Clone)]
 pub struct InputSettings {
     pub start: OffsetDateTime,
     /// Elapsed schedule time from the playout item's start to this pipeline.
@@ -412,6 +413,7 @@ impl FfmpegInputArgs for LiveStreamInputSource {
     }
 }
 
+#[derive(Clone)]
 pub struct ProbedInput {
     pub input_source: InputSource,
     pub probe_result: ProbeResult,

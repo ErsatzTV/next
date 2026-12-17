@@ -640,6 +640,7 @@ pub struct Pipeline {
     input_request_context: FfmpegInputRequestContext,
     output_context: OutputContext,
     stream_start: Option<Duration>,
+    software_fallback_inputs: Option<Box<(InputSettings, OutputSettings)>>,
 }
 
 impl Pipeline {
@@ -740,6 +741,24 @@ impl Pipeline {
                 final_output_settings.accel = None;
             }
         }
+
+        let software_fallback_inputs = if copy_decisions.video != Some(CopyDecision::Copy)
+            && audio_codec != AudioCodec::Copy
+            && !ffmpeg_info.capabilities().shortest_video_early_release
+            && final_output_settings.audio.transcode.loudness.is_some()
+            && input_settings.audio_input.probe_result.path
+                == input_settings.video_input.probe_result.path
+            && matches!(
+                &final_output_settings.accel,
+                Some(HardwareAccel::Qsv(qsv)) if qsv.capabilities.requires_fixed_pool()
+            ) {
+            Some(Box::new((
+                input_settings.clone(),
+                final_output_settings.clone(),
+            )))
+        } else {
+            None
+        };
 
         let hdr = match (
             video_stream.dv_profile,
@@ -1526,6 +1545,7 @@ impl Pipeline {
             output_context,
             env_vars,
             stream_start,
+            software_fallback_inputs,
         })
     }
 
@@ -1632,6 +1652,18 @@ impl Pipeline {
             }
         }
 
+        if self.qsv_fixed_pool_needs_software_fallback()
+            && let Some(fallback_inputs) = self.software_fallback_inputs.take()
+        {
+            let (input_settings, mut output_settings) = *fallback_inputs;
+            log::debug!(
+                "falling back to software pipeline for fixed-pool QSV loudnorm with shared demuxer without shortest_video_early_release"
+            );
+            output_settings.accel = None;
+            *self = Pipeline::full(&self.ffmpeg_info, input_settings, output_settings)?;
+            return self.optimize();
+        }
+
         if self.subtitle_needs_own_input() {
             for input in &mut self.inputs {
                 if let PipelineInput::Subtitle { own_input, .. } = input {
@@ -1643,7 +1675,7 @@ impl Pipeline {
         if self.shortest_needs_small_buffer() {
             for option in &mut self.output_options {
                 if let OutputOption::Shortest(buffer) = option {
-                    *buffer = Some(Duration::from_millis(500));
+                    *buffer = Some(Duration::from_millis(100));
                 }
             }
         }
@@ -1753,25 +1785,52 @@ impl Pipeline {
         qsv.capabilities.requires_fixed_pool() && (loudnorm_with_canvas || keeps_sync)
     }
 
-    /// loudnorm delays audio by ~3 s, so -shortest queues video until audio arrives.
-    /// With a shared demuxer, that queue uses up a fixed qsv pool (64). With audio on its own
-    /// input, ffmpeg (ETV-ffmpeg 0031) pauses video's demuxer instead.
-    fn shortest_needs_small_buffer(&self) -> bool {
+    fn audio_shares_video_demuxer(&self) -> bool {
+        let Some(video_path) = self.inputs.iter().find_map(|i| match i {
+            PipelineInput::Video { path, .. } => Some(path.as_str()),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        self.inputs.iter().any(|i| {
+            matches!(
+                i,
+                PipelineInput::Audio {
+                    path,
+                    own_input: false,
+                    ..
+                } if path == video_path
+            )
+        })
+    }
+
+    fn qsv_fixed_pool_needs_software_fallback(&self) -> bool {
         let Some(HardwareAccel::Qsv(qsv)) = &self.accel else {
             return false;
         };
 
-        let audio_own_input = self.inputs.iter().any(|i| {
-            matches!(
-                i,
-                PipelineInput::Audio {
-                    own_input: true,
-                    ..
-                }
-            )
-        });
+        !self.ffmpeg_info.capabilities().shortest_video_early_release
+            && self.output_context.video_encoder != VideoEncoder::Copy
+            && self.output_context.audio_codec != AudioCodec::Copy
+            && qsv.capabilities.requires_fixed_pool()
+            && self.has_loudnorm()
+            && self.audio_shares_video_demuxer()
+    }
 
-        qsv.capabilities.requires_fixed_pool() && self.has_loudnorm() && !audio_own_input
+    /// loudnorm delays audio by ~3 s, so -shortest queues uncompressed video frames in `sq_enc`
+    /// until audio arrives. With `0054`, early release drains video frames once their FIFO span
+    /// reaches 0.1 s without touching audio timestamps.
+    fn shortest_needs_small_buffer(&self) -> bool {
+        self.ffmpeg_info.capabilities().shortest_video_early_release
+            && self.output_context.video_encoder != VideoEncoder::Copy
+            && self.output_context.audio_codec != AudioCodec::Copy
+            && self
+                .output_options
+                .iter()
+                .any(|o| matches!(o, OutputOption::Shortest(_)))
+            && self.has_loudnorm()
+            && self.audio_shares_video_demuxer()
     }
 
     /// Without 0007/0017, sparse bitmap subtitles stall `-readrate` and cause `sub2video` heartbeat
@@ -3311,13 +3370,17 @@ mod tests {
         let downmix = args.iter().position(|a| a == "-downmix").expect("-downmix");
         assert!(inputs[0] < downmix && downmix < inputs[1], "{args:?}");
 
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
     }
 
-    fn shortest_buf_duration(args: &ArgVec) -> Option<&str> {
+    fn shortest_video_buf_duration(args: &ArgVec) -> Option<&str> {
+        assert!(
+            !args.iter().any(|a| a == "-shortest_buf_duration"),
+            "legacy global -shortest_buf_duration must not be emitted: {args:?}"
+        );
         assert!(args.iter().any(|a| a == "-shortest"), "{args:?}");
         args.windows(2)
-            .find(|a| a[0] == "-shortest_buf_duration")
+            .find(|a| a[0] == "-shortest_video_buf_duration")
             .map(|a| a[1].as_ref())
     }
 
@@ -3330,7 +3393,11 @@ mod tests {
                 1,
                 "runtime {runtime_api:?}: {args:?}"
             );
-            assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+            assert_eq!(
+                shortest_video_buf_duration(&args),
+                Some("0.100"),
+                "{args:?}"
+            );
         }
     }
 
@@ -3342,14 +3409,17 @@ mod tests {
             1,
             "{args:?}"
         );
-        // encoder input is still qsv frames from a fixed pool
-        assert_eq!(shortest_buf_duration(&args), Some("0.500"), "{args:?}");
+        assert_eq!(
+            shortest_video_buf_duration(&args),
+            Some("0.100"),
+            "{args:?}"
+        );
     }
 
     #[test]
     fn audio_shares_the_video_input_without_loudnorm_or_canvas() {
         for (canvas, loudness, buffer) in [
-            (false, true, Some("0.500")),
+            (false, true, Some("0.100")),
             (true, false, None),
             (false, false, None),
         ] {
@@ -3366,7 +3436,7 @@ mod tests {
                 1,
                 "canvas={canvas} loudness={loudness}: {args:?}"
             );
-            assert_eq!(shortest_buf_duration(&args), buffer, "{args:?}");
+            assert_eq!(shortest_video_buf_duration(&args), buffer, "{args:?}");
         }
     }
 
@@ -3398,12 +3468,12 @@ mod tests {
         for (format_name, buffer) in [
             (Some("matroska,webm"), None),
             (Some("mov,mp4,m4a,3gp,3g2,mj2"), None),
-            (Some("mpegts"), Some("0.500")),
-            (None, Some("0.500")),
+            (Some("mpegts"), Some("0.100")),
+            (None, Some("0.100")),
         ] {
             let args = loudnorm_args_in(format_name, Duration::ZERO, false, true, (1, 35), true);
             assert_eq!(
-                shortest_buf_duration(&args),
+                shortest_video_buf_duration(&args),
                 buffer,
                 "{format_name:?}: {args:?}"
             );
@@ -3411,9 +3481,248 @@ mod tests {
     }
 
     #[test]
-    fn loudnorm_without_canvas_keeps_default_shortest_buffer_with_dynamic_qsv_pools() {
-        let args = loudnorm_args_with(Duration::ZERO, false, true, (2, 9), true);
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+    fn loudnorm_shortest_video_early_release_covers_capabilities_accels_inputs_and_copy() {
+        use crate::capabilities::rkmpp::RkmppCapabilities;
+        use crate::ffmpeg_info::{FfmpegCapabilities, KnownEncoder, KnownHardwareAccel};
+        use crate::output_settings::CopyPolicy;
+
+        let all_caps = FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::all());
+        let caps_9_1_2 =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::etv_9_1_2());
+        let conservative =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+
+        let loudnorm_output = || {
+            let mut output = stereo_output();
+            output.audio.transcode.loudness =
+                Some(crate::output_settings::AudioLoudnessSettings::default());
+            output
+        };
+
+        // Software transcode: gated strictly on shortest_video_early_release.
+        for (info, expected) in [
+            (&all_caps, Some("0.100")),
+            (&caps_9_1_2, None),
+            (&conservative, None),
+        ] {
+            let mut pipeline =
+                Pipeline::full(info, multichannel_ac3_input("main.mkv"), loudnorm_output())
+                    .unwrap();
+            pipeline.optimize().unwrap();
+            assert_eq!(
+                shortest_video_buf_duration(&pipeline.args()),
+                expected,
+                "caps={:?}",
+                info.capabilities().shortest_video_early_release
+            );
+        }
+
+        // Loudnorm off: never emitted even when capable.
+        let mut no_loudnorm = Pipeline::full(
+            &all_caps,
+            multichannel_ac3_input("main.mkv"),
+            stereo_output(),
+        )
+        .unwrap();
+        no_loudnorm.optimize().unwrap();
+        assert_eq!(shortest_video_buf_duration(&no_loudnorm.args()), None);
+
+        // Distinct audio file: never emitted (no shared demuxer).
+        let distinct = separate_audio_input(
+            InputSource::Local(crate::input::LocalInputSource {
+                path: String::from("song.flac"),
+            }),
+            Duration::ZERO,
+        );
+        let mut distinct_pipeline = Pipeline::full(&all_caps, distinct, loudnorm_output()).unwrap();
+        distinct_pipeline.optimize().unwrap();
+        assert_eq!(shortest_video_buf_duration(&distinct_pipeline.args()), None);
+
+        // Generated silence (missing audio stream): never emitted (no shared demuxer).
+        let mut silent = multichannel_ac3_input("silent.mkv");
+        silent
+            .audio_input
+            .probe_result
+            .streams
+            .retain(|s| !matches!(s, ProbeResultStream::Audio(_)));
+        let mut silent_pipeline = Pipeline::full(&all_caps, silent, loudnorm_output()).unwrap();
+        silent_pipeline.optimize().unwrap();
+        assert_eq!(shortest_video_buf_duration(&silent_pipeline.args()), None);
+
+        // Video copy: -shortest retained, no early-release buffer (D2).
+        let mut video_copy_out = loudnorm_output();
+        video_copy_out.video.copy = Some(CopyPolicy::default());
+        video_copy_out.video.transcode.size = None;
+        let mut video_copy = Pipeline::full(
+            &all_caps,
+            multichannel_ac3_input("main.mkv"),
+            video_copy_out,
+        )
+        .unwrap();
+        video_copy.optimize().unwrap();
+        let vc_args = video_copy.args();
+        assert_eq!(arg_value(&vc_args, "-vcodec"), Some("copy"));
+        assert_eq!(shortest_video_buf_duration(&vc_args), None);
+
+        // Audio copy: -shortest and both buffer options absent (D2).
+        let mut audio_copy_out = loudnorm_output();
+        audio_copy_out.audio.copy = Some(CopyPolicy::default());
+        let mut audio_copy = Pipeline::full(
+            &all_caps,
+            multichannel_ac3_input("main.mkv"),
+            audio_copy_out,
+        )
+        .unwrap();
+        audio_copy.optimize().unwrap();
+        let ac_args = audio_copy.args();
+        assert_eq!(arg_value(&ac_args, "-acodec"), Some("copy"));
+        assert!(!ac_args.iter().any(|a| a == "-shortest"), "{ac_args:?}");
+        assert!(
+            !ac_args.iter().any(|a| a == "-shortest_video_buf_duration"),
+            "{ac_args:?}"
+        );
+        assert!(
+            !ac_args.iter().any(|a| a == "-shortest_buf_duration"),
+            "{ac_args:?}"
+        );
+
+        // RKMPP with 0031 reopens audio for loudnorm: no early-release buffer.
+        let mut rkmpp_info = all_caps.clone();
+        rkmpp_info
+            .hwaccels
+            .insert(KnownHardwareAccel::Rkmpp.to_string());
+        rkmpp_info
+            .encoders
+            .insert(KnownEncoder::H264Rkmpp.to_string());
+        let mut rkmpp_out = loudnorm_output();
+        rkmpp_out.accel = Some(HardwareAccel::Rkmpp(crate::accel::rkmpp::Rkmpp {
+            capabilities: RkmppCapabilities {
+                supported_decoders: Default::default(),
+                supported_encoders: [(VideoFormat::H264, 8)].into(),
+            },
+        }));
+        let mut rkmpp =
+            Pipeline::full(&rkmpp_info, multichannel_ac3_input("main.ts"), rkmpp_out).unwrap();
+        rkmpp.optimize().unwrap();
+        let rkmpp_args = rkmpp.args();
+        assert_eq!(
+            rkmpp_args.iter().filter(|a| *a == "main.ts").count(),
+            2,
+            "{rkmpp_args:?}"
+        );
+        assert_eq!(shortest_video_buf_duration(&rkmpp_args), None);
+
+        // D4: fixed-pool QSV without shortest_video_early_release (9.1-2) falls back to software
+        // only when audio actually shares the demuxer (TS without QSV canvas, or TS with software
+        // canvas), and stays on QSV when audio is reopened (MP4 or TS with QSV canvas).
+        let make_qsv_info = |caps: FfmpegCapabilities, overlay_qsv: bool| {
+            let mut info = FfmpegInfo::software_defaults().with_capabilities(caps);
+            info.hwaccels.insert(KnownHardwareAccel::Qsv.to_string());
+            info.encoders.insert(KnownEncoder::H264Qsv.to_string());
+            if overlay_qsv {
+                info.video_filters
+                    .insert(KnownVideoFilter::OverlayQsv.to_string());
+            }
+            info
+        };
+        let make_qsv = |runtime: (u16, u16)| {
+            let mut qsv = qsv_with_runtime(runtime);
+            if let HardwareAccel::Qsv(ref mut q) = qsv {
+                q.capabilities
+                    .supported_encoders
+                    .insert(VideoFormat::H264, vec![8]);
+            }
+            qsv
+        };
+
+        for (format_name, canvas, overlay_qsv, runtime, caps, expected_codec, expected_buf) in [
+            // Dynamic QSV without 0054: stays QSV, no buffer cap.
+            (
+                Some("mpegts"),
+                false,
+                true,
+                (2, 9),
+                FfmpegCapabilities::etv_9_1_2(),
+                "h264_qsv",
+                None,
+            ),
+            // Fixed QSV + TS + no canvas without 0054: D4 software fallback, no buffer cap.
+            (
+                Some("mpegts"),
+                false,
+                true,
+                (1, 35),
+                FfmpegCapabilities::etv_9_1_2(),
+                "libx264",
+                None,
+            ),
+            // Fixed QSV + TS + software canvas (no overlay_qsv) without 0054: D4 software fallback.
+            (
+                Some("mpegts"),
+                true,
+                false,
+                (1, 35),
+                FfmpegCapabilities::etv_9_1_2(),
+                "libx264",
+                None,
+            ),
+            // Fixed QSV + TS + QSV canvas without 0054: audio reopened via 0031 -> stays QSV.
+            (
+                Some("mpegts"),
+                true,
+                true,
+                (1, 35),
+                FfmpegCapabilities::etv_9_1_2(),
+                "h264_qsv",
+                None,
+            ),
+            // Fixed QSV + MP4 without 0054: audio reopened via 0031 -> stays QSV.
+            (
+                Some("mov,mp4,m4a,3gp,3g2,mj2"),
+                false,
+                true,
+                (1, 35),
+                FfmpegCapabilities::etv_9_1_2(),
+                "h264_qsv",
+                None,
+            ),
+            // Fixed QSV + TS + no canvas WITH 0054: stays QSV with 0.100 s early release.
+            (
+                Some("mpegts"),
+                false,
+                true,
+                (1, 35),
+                FfmpegCapabilities::all(),
+                "h264_qsv",
+                Some("0.100"),
+            ),
+        ] {
+            let mut input = multichannel_ac3_input("main.mkv");
+            input.audio_input.probe_result.format_name = format_name.map(str::to_owned);
+            if canvas {
+                input.graphics_inputs.push(canvas_input(InputSource::Local(
+                    crate::input::LocalInputSource {
+                        path: "canvas.nut".to_owned(),
+                    },
+                )));
+            }
+            let mut output = loudnorm_output();
+            output.accel = Some(make_qsv(runtime));
+            let info = make_qsv_info(caps, overlay_qsv);
+            let mut pipeline = Pipeline::full(&info, input, output).unwrap();
+            pipeline.optimize().unwrap();
+            let args = pipeline.args();
+            assert_eq!(
+                arg_value(&args, "-vcodec"),
+                Some(expected_codec),
+                "format={format_name:?} canvas={canvas} overlay_qsv={overlay_qsv} runtime={runtime:?}: {args:?}"
+            );
+            assert_eq!(
+                shortest_video_buf_duration(&args),
+                expected_buf,
+                "format={format_name:?} canvas={canvas} overlay_qsv={overlay_qsv} runtime={runtime:?}: {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -4542,7 +4851,7 @@ mod tests {
         let args = pipeline.args();
         assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
 
         let input = separate_audio_input(
             InputSource::Local(crate::input::LocalInputSource {
@@ -4557,7 +4866,7 @@ mod tests {
         let args = pipeline.args();
         assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
         assert_eq!(args_by_input(&args).len(), 2, "{args:?}");
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
 
         let mut silent_input = multichannel_ac3_input("silent.mkv");
         silent_input
@@ -4572,7 +4881,7 @@ mod tests {
         let args = pipeline.args();
         assert_eq!(arg_value(&args, "-vcodec"), Some("libx264"));
         assert_eq!(args_by_input(&args).len(), 2, "{args:?}");
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
 
         let mut input = multichannel_ac3_input("main.mkv");
         input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
@@ -4583,7 +4892,7 @@ mod tests {
         let args = pipeline.args();
         assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
 
         let fully_conservative = qsv_conservative
             .clone()
@@ -4620,7 +4929,7 @@ mod tests {
         let args = pipeline.args();
         assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
-        assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+        assert_eq!(shortest_video_buf_duration(&args), None, "{args:?}");
     }
 
     #[test]
