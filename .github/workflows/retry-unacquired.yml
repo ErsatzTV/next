@@ -1,0 +1,28 @@
+name: Retry Unacquired Jobs
+on:
+  workflow_run:
+    workflows: [CI, Develop, Pull Request, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    name: Retry
+    # later attempts are watched by the first attempt's job, which loops until done
+    if: >-
+      github.event.workflow_run.run_attempt == 1
+      && contains(fromJSON('["failure","cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+      - name: Retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/retry-unacquired.sh "${{ github.event.workflow_run.id }}"
