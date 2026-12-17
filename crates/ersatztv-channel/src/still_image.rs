@@ -53,7 +53,7 @@ async fn render(
                 .await
                 .map_err(|e| e.to_string())
         }
-        InputSource::Lavfi(_) | InputSource::Rtsp(_) => {
+        InputSource::Lavfi(_) | InputSource::LiveStream(_) => {
             Err(String::from("unsupported source type"))
         }
     }

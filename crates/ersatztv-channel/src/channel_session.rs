@@ -25,7 +25,8 @@ use ffpipeline::frame_rate::FrameRate;
 use ffpipeline::frame_size::FrameSize;
 use ffpipeline::input::{
     FfmpegInputArgs, GraphicsInput, HttpInputOptions, HttpInputSource, InputSettings, InputSource,
-    LavfiInputSource, LocalInputSource, ProbedInput, RtspInputOptions, RtspInputSource,
+    LavfiInputSource, LiveStreamInputOptions, LiveStreamInputSource, LiveStreamProtocol,
+    LocalInputSource, ProbedInput,
 };
 use ffpipeline::keyframe_seek::{
     CopySeekRequest, InputStart, Keyframe, KeyframeLocator, plan_copy_seek,
@@ -1458,14 +1459,18 @@ impl ChannelSession {
             }
             PlayoutItemSource::Rtsp {
                 uri, timeout_us, ..
-            } => {
-                let expanded_uri = expand_template(&uri)?;
-
-                Ok(InputSource::Rtsp(RtspInputSource {
-                    uri: expanded_uri,
-                    options: RtspInputOptions { timeout_us },
-                }))
-            }
+            } => Ok(InputSource::LiveStream(LiveStreamInputSource {
+                uri: expand_template(&uri)?,
+                protocol: LiveStreamProtocol::Rtsp,
+                options: LiveStreamInputOptions { timeout_us },
+            })),
+            PlayoutItemSource::Rtmp {
+                uri, timeout_us, ..
+            } => Ok(InputSource::LiveStream(LiveStreamInputSource {
+                uri: expand_template(&uri)?,
+                protocol: LiveStreamProtocol::Rtmp,
+                options: LiveStreamInputOptions { timeout_us },
+            })),
             PlayoutItemSource::Script { command, args, .. } => {
                 let url = self.local_proxy_server.register_script(ScriptCommand {
                     command: expand_template(&command)?,
@@ -2160,6 +2165,7 @@ fn source_is_live(source: &PlayoutItemSource) -> bool {
             is_live: Some(true),
             ..
         } | PlayoutItemSource::Rtsp { .. }
+            | PlayoutItemSource::Rtmp { .. }
     )
 }
 
@@ -2678,7 +2684,14 @@ mod tests {
             timeout_us: None,
             probe_hint: None,
         };
+        let rtmp = PlayoutItemSource::Rtmp {
+            uri: String::from("rtmp://example.com/live/stream"),
+            timeout_us: None,
+            probe_hint: None,
+        };
 
+        assert!(source_is_live(&rtsp));
+        assert!(source_is_live(&rtmp));
         assert!(supports_supplemental_frame_metadata_probe(&local_unhinted));
         assert!(supports_supplemental_frame_metadata_probe(&http_vod));
         assert!(!supports_supplemental_frame_metadata_probe(&local_hinted));
@@ -2692,6 +2705,7 @@ mod tests {
         assert!(!source_is_safe_to_reopen(&http_live));
         assert!(!source_is_safe_to_reopen(&script));
         assert!(!source_is_safe_to_reopen(&rtsp));
+        assert!(!source_is_safe_to_reopen(&rtmp));
     }
 
     #[cfg(unix)]

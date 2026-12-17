@@ -185,6 +185,7 @@ async fn every_source_kind_loads() {
         json!({ "source_type": "lavfi", "params": "testsrc" }),
         json!({ "source_type": "http", "uri": "http://example.com/a.ts", "is_live": true }),
         json!({ "source_type": "rtsp", "uri": "rtsp://example.com/live" }),
+        json!({ "source_type": "rtmp", "uri": "rtmp://example.com/live/stream" }),
         json!({ "source_type": "script", "command": "yt-dlp", "args": ["-o", "-"] }),
     ];
     for source in sources {

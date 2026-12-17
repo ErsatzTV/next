@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Disable B-frames with `normalization.video.b_frames: false` (channel config 0.1.9)
   - Copied video keeps the source's B-frames
   - QSV and Intel VAAPI HEVC still emit low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices
+- Add live `rtmp` playout source for `rtmp://` and `rtmps://` URIs (playout schema `0.0.9`)
 
 ### Changed
 - Fall back to software video encoding when FFmpeg lacks the selected hardware encoder

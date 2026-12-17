@@ -14,7 +14,7 @@ pub const DATE_FORMAT: Iso8601<DATE_CONFIG> = Iso8601::<DATE_CONFIG>;
 
 pub const SUPPORTED_SCHEMA: SchemaVersion = SchemaVersion {
     breaking: 0,
-    compatible: 8,
+    compatible: 9,
 };
 pub const SCHEMA: VersionedSchema =
     VersionedSchema::new("https://ersatztv.org/playout/version/", SUPPORTED_SCHEMA);
@@ -273,6 +273,13 @@ pub enum PlayoutItemSource {
         #[serde(skip_serializing_if = "Option::is_none")]
         probe_hint: Option<ProbeHint>,
     },
+    Rtmp {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_us: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probe_hint: Option<ProbeHint>,
+    },
     Script {
         /// Command that writes an MPEG-TS stream to its stdout
         command: String,
@@ -313,6 +320,7 @@ impl PlayoutItemSource {
             | PlayoutItemSource::Lavfi { probe_hint, .. }
             | PlayoutItemSource::Http { probe_hint, .. }
             | PlayoutItemSource::Rtsp { probe_hint, .. }
+            | PlayoutItemSource::Rtmp { probe_hint, .. }
             | PlayoutItemSource::Script { probe_hint, .. } => probe_hint.as_ref(),
             PlayoutItemSource::Dynamic { .. } => None,
         }
@@ -857,7 +865,7 @@ mod tests {
     async fn newer_schema_is_rejected_with_supported_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("playout.json");
-        let newer = "https://ersatztv.org/playout/version/0.0.9";
+        let newer = "https://ersatztv.org/playout/version/0.0.10";
         let value = serde_json::json!({ "version": newer, "items": [] });
         tokio::fs::write(&path, serde_json::to_vec(&value).unwrap())
             .await
@@ -869,7 +877,7 @@ mod tests {
                 supported,
             })) => {
                 assert_eq!(found, newer);
-                assert_eq!(supported, "https://ersatztv.org/playout/version/0.0.8");
+                assert_eq!(supported, "https://ersatztv.org/playout/version/0.0.9");
             }
             other => panic!("expected Unsupported, got {:?}", other.err()),
         }
