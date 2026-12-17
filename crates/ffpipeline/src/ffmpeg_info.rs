@@ -341,6 +341,7 @@ pub struct FfmpegCapabilities {
     pub scale_vulkan_honors_frame_size: bool,
     pub rkmpp_forced_idr_exact: bool,
     pub rkmpp_nv15_swscale_safe: bool,
+    pub shortest_video_early_release: bool,
 }
 
 impl FfmpegCapabilities {
@@ -363,6 +364,7 @@ impl FfmpegCapabilities {
         "scale_vulkan_honors_frame_size",
         "rkmpp_forced_idr_exact",
         "rkmpp_nv15_swscale_safe",
+        "shortest_video_early_release",
     ];
 
     pub const fn conservative() -> Self {
@@ -385,6 +387,7 @@ impl FfmpegCapabilities {
             scale_vulkan_honors_frame_size: false,
             rkmpp_forced_idr_exact: false,
             rkmpp_nv15_swscale_safe: false,
+            shortest_video_early_release: false,
         }
     }
 
@@ -408,6 +411,7 @@ impl FfmpegCapabilities {
             scale_vulkan_honors_frame_size: true,
             rkmpp_forced_idr_exact: true,
             rkmpp_nv15_swscale_safe: true,
+            shortest_video_early_release: true,
         }
     }
 
@@ -431,6 +435,7 @@ impl FfmpegCapabilities {
             scale_vulkan_honors_frame_size: true,
             rkmpp_forced_idr_exact: true,
             rkmpp_nv15_swscale_safe: true,
+            shortest_video_early_release: false,
         }
     }
 
@@ -464,6 +469,7 @@ impl FfmpegCapabilities {
             "scale_vulkan_honors_frame_size" => self.scale_vulkan_honors_frame_size = true,
             "rkmpp_forced_idr_exact" => self.rkmpp_forced_idr_exact = true,
             "rkmpp_nv15_swscale_safe" => self.rkmpp_nv15_swscale_safe = true,
+            "shortest_video_early_release" => self.shortest_video_early_release = true,
             _ => return false,
         }
         true
@@ -505,7 +511,8 @@ impl FfmpegCapabilities {
             }
             if hw.qsv_fixed_pool
                 && ((cfg!(target_os = "windows") && !self.qsv_fixed_pool_d3d11_reliable)
-                    || !self.shortest_schedules_separate_inputs)
+                    || !self.shortest_schedules_separate_inputs
+                    || !self.shortest_video_early_release)
             {
                 keys.push("qsv_fixed_pool_software_transcode");
             }
@@ -1316,10 +1323,24 @@ vpp_qsv AVOptions:
             assert_eq!(caps, FfmpegCapabilities::etv_9_1_2(), "{bridge}");
             assert_eq!(
                 FfmpegBehaviorProfile::from_capabilities(&caps),
-                FfmpegBehaviorProfile::Full,
+                FfmpegBehaviorProfile::Partial,
                 "{bridge}"
             );
         }
+
+        let caps_0053_names: Vec<&str> = FfmpegCapabilities::ALL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != "shortest_video_early_release")
+            .collect();
+        assert_eq!(caps_0053_names.len(), 18);
+        let (caps_0053, unknown_0053) = FfmpegCapabilities::from_names(caps_0053_names);
+        assert!(unknown_0053.is_empty());
+        assert_eq!(caps_0053, FfmpegCapabilities::etv_9_1_2());
+        assert_eq!(
+            FfmpegBehaviorProfile::from_capabilities(&caps_0053),
+            FfmpegBehaviorProfile::Partial
+        );
 
         for conservative in [
             None,
@@ -1476,9 +1497,9 @@ vpp_qsv AVOptions:
             .await
             .expect("9.1-2 bridge should load");
         assert_eq!(info.version(), Some("n9.1-etv.2"));
-        assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Full);
+        assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Partial);
         assert_eq!(info.capabilities(), &FfmpegCapabilities::etv_9_1_2());
-        assert_eq!(info.conservative_warning(), None);
+        assert!(info.conservative_warning().is_some());
     }
 
     #[test]
@@ -1559,6 +1580,31 @@ vpp_qsv AVOptions:
         sorted.sort();
         sorted.dedup();
         assert_eq!(modern_intel, sorted);
+
+        let fixed_qsv_hw = AvailableHardware {
+            qsv: true,
+            qsv_fixed_pool: true,
+            ..AvailableHardware::default()
+        };
+        let dynamic_qsv_hw = AvailableHardware {
+            qsv: true,
+            qsv_fixed_pool: false,
+            ..AvailableHardware::default()
+        };
+        assert_eq!(
+            FfmpegCapabilities::etv_9_1_2().compatibility_limitations(&fixed_qsv_hw),
+            vec!["qsv_fixed_pool_software_transcode"]
+        );
+        assert!(
+            FfmpegCapabilities::etv_9_1_2()
+                .compatibility_limitations(&dynamic_qsv_hw)
+                .is_empty()
+        );
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&fixed_qsv_hw)
+                .is_empty()
+        );
     }
 
     #[test]

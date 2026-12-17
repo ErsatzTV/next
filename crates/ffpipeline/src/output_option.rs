@@ -84,7 +84,7 @@ impl OutputOption {
             OutputOption::Shortest(Some(buffer)) => {
                 args![
                     "-shortest",
-                    "-shortest_buf_duration",
+                    "-shortest_video_buf_duration",
                     format!("{:.3}", buffer.as_secs_f64()),
                 ]
             }

@@ -416,6 +416,37 @@ macro_rules! shared_tests {
         }
 
         #[::rstest::rstest]
+        #[::tokio::test]
+        #[ignore]
+        async fn loudness_short_trim(#[values(1600, 2600)] duration_ms: u64) {
+            $crate::common::shared::run(
+                $accel().await,
+                $crate::common::shared::loudness_short_trim(duration_ms),
+            )
+            .await;
+        }
+
+        #[::tokio::test]
+        #[ignore]
+        async fn loudness_short_eof() {
+            $crate::common::shared::run(
+                $accel().await,
+                $crate::common::shared::loudness_short_eof(),
+            )
+            .await;
+        }
+
+        #[::tokio::test]
+        #[ignore]
+        async fn loudness_low_fps() {
+            $crate::common::shared::run(
+                $accel().await,
+                $crate::common::shared::loudness_low_fps(),
+            )
+            .await;
+        }
+
+        #[::rstest::rstest]
         #[case::down("1080p_h264.ts", "24", false)]
         #[case::up_ntsc("720p_h264.ts", "60000/1001", false)]
         #[case::deinterlaced("1080i_h264.ts", "25", true)]
@@ -934,6 +965,7 @@ pub fn transcode(src: &'static str, res: FrameSize, vf: (&str, u8), af: AudioFor
         burned_point: None,
         text_color: None,
         check_av_alignment: false,
+        check_av_end_alignment: None,
         check_segments: false,
         check_watermark_persists: false,
         channel_tones: None,
@@ -954,6 +986,7 @@ fn source_sized(src: &'static str, size: FrameSize) -> TestCase {
         burned_point: None,
         text_color: None,
         check_av_alignment: false,
+        check_av_end_alignment: None,
         check_segments: false,
         check_watermark_persists: false,
         channel_tones: None,
@@ -1214,6 +1247,37 @@ pub fn past_shortest_buffer_loudness(src: &'static str) -> TestCase {
 pub fn loudness_normalization() -> TestCase {
     let mut test_case = source_sized("1080p_h264.ts", SIZE_1080P);
     test_case.params.loudness = Some(AudioLoudnessSettings::default());
+    test_case
+}
+
+pub fn loudness_short_trim(duration_ms: u64) -> TestCase {
+    let duration = Duration::from_millis(duration_ms);
+    let mut test_case = transcode("long_gop_h264.ts", SIZE_720P, ("h264", 8), AudioFormat::Aac);
+    test_case.params.duration = duration;
+    test_case.params.loudness = Some(AudioLoudnessSettings::default());
+    test_case.check_av_end_alignment = Some(duration);
+    test_case
+}
+
+pub fn loudness_short_eof() -> TestCase {
+    let mut test_case = source_sized("1080p_h264.ts", SIZE_1080P);
+    test_case.params.duration = Duration::from_secs(5);
+    test_case.params.loudness = Some(AudioLoudnessSettings::default());
+    test_case.check_av_end_alignment = Some(Duration::from_secs(2));
+    test_case
+}
+
+pub fn loudness_low_fps() -> TestCase {
+    let duration = Duration::from_secs(4);
+    let mut test_case = transcode(
+        "1080p_h264_1fps.mp4",
+        SIZE_720P,
+        ("h264", 8),
+        AudioFormat::Aac,
+    );
+    test_case.params.duration = duration;
+    test_case.params.loudness = Some(AudioLoudnessSettings::default());
+    test_case.check_av_end_alignment = Some(duration);
     test_case
 }
 

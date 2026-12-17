@@ -61,6 +61,8 @@ pub struct TestCase {
     /// Color that burned-in text must show in the bottom quarter of the frame
     pub text_color: Option<[u8; 3]>,
     pub check_av_alignment: bool,
+    /// Checks start/end A/V alignment and expected video duration across all segments
+    pub check_av_end_alignment: Option<Duration>,
     /// Checks every HLS segment, not just the first, for keyframe-aligned cuts
     pub check_segments: bool,
     /// The output must cover the whole duration with the default watermark on every frame
@@ -335,6 +337,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
 
     let has_loudnorm = output.audio.transcode.loudness.is_some();
     let distinct_audio_input = input_has_distinct_audio(&input);
+    let audio_reopens_on_fixed_qsv = input_audio_reopens_on_fixed_qsv(&input);
 
     let mut pipeline = generate_pipeline(&ffmpeg_info, input, output).unwrap();
     assert_eq!(
@@ -347,6 +350,17 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     let args: Vec<String> = pipeline.args().iter().map(|a| a.to_string()).collect();
     assert_stream_copy(&args, "-vcodec", video_copied);
     assert_stream_copy(&args, "-acodec", audio_copied);
+    assert_shortest_video_buf_duration(
+        &ffmpeg_info,
+        accel.as_ref(),
+        &source_video,
+        video_copied,
+        audio_copied,
+        has_loudnorm,
+        distinct_audio_input,
+        audio_reopens_on_fixed_qsv,
+        &args,
+    );
     let cmd = args.join(" ");
     for filter in disabled_filters {
         assert!(
@@ -369,6 +383,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
             audio_copied,
             has_loudnorm,
             distinct_audio_input,
+            audio_reopens_on_fixed_qsv,
             &args,
         );
     }
@@ -393,6 +408,9 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     }
     if test_case.check_av_alignment {
         assert_av_aligned(&test_env.ffprobe, &segment).await;
+    }
+    if let Some(expected_duration) = test_case.check_av_end_alignment {
+        assert_av_end_aligned(&test_env.ffprobe, dir.path(), expected_duration).await;
     }
     let output_probe = probe_file(&test_env.ffmpeg, &test_env.ffprobe, &segment).await;
     // scale_rkrga upscales on the default RGA3 cores shift the picture right and down by about 2 px
@@ -644,6 +662,7 @@ pub async fn run_canvas_test(
         .expect("no video stream in main");
     let input = build_input(&main, probe, Duration::from_secs(1), Some(graphics));
     let distinct_audio_input = input_has_distinct_audio(&input);
+    let audio_reopens_on_fixed_qsv = input_audio_reopens_on_fixed_qsv(&input);
     let output = build_output(
         dir.path(),
         TestOutputParams {
@@ -691,6 +710,7 @@ pub async fn run_canvas_test(
             false,
             false,
             distinct_audio_input,
+            audio_reopens_on_fixed_qsv,
             &args,
         );
     }
@@ -2181,6 +2201,7 @@ pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<Hard
                     false,
                     has_loudnorm,
                     distinct_audio_input,
+                    false,
                 );
                 let expect_hw_overlay = with_watermark
                     && !software_fallback
@@ -2629,40 +2650,51 @@ pub fn mean_volume(volumedetect_log: &str) -> Option<f64> {
 
 /// one 30 fps video frame plus one AAC frame
 const AV_ALIGNMENT_TOLERANCE: f64 = 0.06;
+/// bidirectional end-alignment tolerance (catches both audio truncation and `apad` overshoot)
+const AV_END_ALIGNMENT_TOLERANCE: f64 = 0.25;
+
+async fn stream_packet_ranges(
+    ffprobe: &Path,
+    paths: &[PathBuf],
+) -> std::collections::HashMap<String, (f64, f64)> {
+    let mut ranges: std::collections::HashMap<String, (f64, f64)> = Default::default();
+    for path in paths {
+        let output = ersatztv_core::process::command(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=codec_type,pts_time,duration_time",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .await
+            .expect("failed to run ffprobe");
+        let packets = String::from_utf8_lossy(&output.stdout);
+
+        for line in packets.lines() {
+            // ffprobe adds an empty side data field
+            let fields: Vec<&str> = line.split(',').collect();
+            let [codec_type, pts, duration, ..] = fields[..] else {
+                continue;
+            };
+            let (Ok(pts), Ok(duration)) = (pts.parse::<f64>(), duration.parse::<f64>()) else {
+                continue;
+            };
+            let range = ranges
+                .entry(codec_type.to_owned())
+                .or_insert((f64::MAX, f64::MIN));
+            range.0 = range.0.min(pts);
+            range.1 = range.1.max(pts + duration);
+        }
+    }
+    ranges
+}
 
 #[allow(dead_code)]
 pub async fn assert_av_aligned(ffprobe: &Path, path: &Path) {
-    let output = ersatztv_core::process::command(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "packet=codec_type,pts_time,duration_time",
-        ])
-        .args(["-of", "csv=p=0"])
-        .arg(path)
-        .output()
-        .await
-        .expect("failed to run ffprobe");
-    let packets = String::from_utf8_lossy(&output.stdout);
-
-    let mut ranges: std::collections::HashMap<String, (f64, f64)> = Default::default();
-    for line in packets.lines() {
-        // ffprobe adds an empty side data field
-        let fields: Vec<&str> = line.split(',').collect();
-        let [codec_type, pts, duration, ..] = fields[..] else {
-            continue;
-        };
-        let (Ok(pts), Ok(duration)) = (pts.parse::<f64>(), duration.parse::<f64>()) else {
-            continue;
-        };
-        let range = ranges
-            .entry(codec_type.to_owned())
-            .or_insert((f64::MAX, f64::MIN));
-        range.0 = range.0.min(pts);
-        range.1 = range.1.max(pts + duration);
-    }
-
+    let ranges = stream_packet_ranges(ffprobe, &[path.to_path_buf()]).await;
     let video = ranges.get("video").expect("no video packets");
     let audio = ranges.get("audio").expect("no audio packets");
     // a copy cut by -t can end the video before the audio
@@ -2670,6 +2702,29 @@ pub async fn assert_av_aligned(ffprobe: &Path, path: &Path) {
         (video.0 - audio.0).abs() < AV_ALIGNMENT_TOLERANCE
             && audio.1 > video.1 - AV_ALIGNMENT_TOLERANCE,
         "audio {audio:?} and video {video:?} are not aligned"
+    );
+}
+
+pub async fn assert_av_end_aligned(ffprobe: &Path, dir: &Path, expected_duration: Duration) {
+    let segments = find_segments(dir);
+    let ranges = stream_packet_ranges(ffprobe, &segments).await;
+    let video = ranges.get("video").expect("no video packets");
+    let audio = ranges.get("audio").expect("no audio packets");
+    let video_duration = video.1 - video.0;
+    let expected = expected_duration.as_secs_f64();
+
+    assert!(
+        (video.0 - audio.0).abs() < AV_ALIGNMENT_TOLERANCE,
+        "audio {audio:?} and video {video:?} start times are not aligned"
+    );
+    assert!(
+        (audio.1 - video.1).abs() < AV_END_ALIGNMENT_TOLERANCE,
+        "audio {audio:?} and video {video:?} end times are not aligned (diff {:.3}s)",
+        audio.1 - video.1
+    );
+    assert!(
+        video_duration >= expected - 0.2 && video_duration <= expected + 0.25,
+        "video duration {video_duration:.3}s does not cover expected {expected:.3}s (video {video:?}, audio {audio:?})"
     );
 }
 
@@ -2682,6 +2737,108 @@ fn input_has_distinct_audio(input: &InputSettings) -> bool {
             .streams
             .iter()
             .any(|s| matches!(s, ProbeResultStream::Audio(_)))
+}
+
+/// Independently mirrors `can_reopen_input` / `own_input_keeps_sync` for fixed-pool QSV.
+fn input_audio_reopens_on_fixed_qsv(input: &InputSettings) -> bool {
+    const TS_DISCONT: [&str; 11] = [
+        "dhav",
+        "dvdvideo",
+        "flv",
+        "hls",
+        "live_flv",
+        "mpeg",
+        "mpegts",
+        "mpegtsraw",
+        "ogg",
+        "rcwt",
+        "ty",
+    ];
+    matches!(input.audio_input.input_source, InputSource::Local(_))
+        && input
+            .audio_input
+            .probe_result
+            .format_name
+            .as_deref()
+            .is_some_and(|name| !name.split(',').any(|n| TS_DISCONT.contains(&n)))
+}
+
+fn expected_audio_shares_demuxer(
+    ffmpeg_info: &FfmpegInfo,
+    accel: Option<&HardwareAccel>,
+    distinct_audio_input: bool,
+    audio_reopens_on_fixed_qsv: bool,
+    has_loudnorm: bool,
+) -> bool {
+    if distinct_audio_input {
+        return false;
+    }
+    if ffmpeg_info
+        .capabilities()
+        .shortest_schedules_separate_inputs
+    {
+        match accel {
+            Some(HardwareAccel::Rkmpp(_)) if has_loudnorm => return false,
+            Some(HardwareAccel::Qsv(qsv))
+                if qsv.capabilities.requires_fixed_pool() && audio_reopens_on_fixed_qsv =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_shortest_video_buf_duration(
+    ffmpeg_info: &FfmpegInfo,
+    accel: Option<&HardwareAccel>,
+    source: &ProbeResultVideoStream,
+    video_copied: bool,
+    audio_copied: bool,
+    has_loudnorm: bool,
+    distinct_audio_input: bool,
+    audio_reopens_on_fixed_qsv: bool,
+    args: &[String],
+) {
+    assert!(
+        !args.iter().any(|a| a == "-shortest_buf_duration"),
+        "legacy global -shortest_buf_duration must not be emitted: {args:?}"
+    );
+    let expect_software_fallback = accel.is_some_and(|a| {
+        expected_software_fallback(
+            ffmpeg_info,
+            a,
+            source,
+            audio_copied,
+            has_loudnorm,
+            distinct_audio_input,
+            audio_reopens_on_fixed_qsv,
+        )
+    });
+    let effective_accel = (!expect_software_fallback).then_some(accel).flatten();
+    let audio_shares_demuxer = expected_audio_shares_demuxer(
+        ffmpeg_info,
+        effective_accel,
+        distinct_audio_input,
+        audio_reopens_on_fixed_qsv,
+        has_loudnorm,
+    );
+    let expect_early_release = ffmpeg_info.capabilities().shortest_video_early_release
+        && !video_copied
+        && !audio_copied
+        && has_loudnorm
+        && audio_shares_demuxer;
+    let actual = args
+        .windows(2)
+        .find(|a| a[0] == "-shortest_video_buf_duration")
+        .map(|a| a[1].as_str());
+    assert_eq!(
+        actual,
+        expect_early_release.then_some("0.100"),
+        "unexpected -shortest_video_buf_duration (accel={accel:?}, fallback={expect_software_fallback}, shared={audio_shares_demuxer}): {args:?}"
+    );
 }
 
 fn expected_hw_decode(
@@ -2751,6 +2908,7 @@ fn expected_software_fallback(
     audio_copied: bool,
     has_loudnorm: bool,
     distinct_audio_input: bool,
+    audio_reopens_on_fixed_qsv: bool,
 ) -> bool {
     let caps = ffmpeg_info.capabilities();
     let HardwareAccel::Qsv(qsv) = accel else {
@@ -2763,8 +2921,19 @@ fn expected_software_fallback(
         && !audio_copied
         && qsv.capabilities.requires_fixed_pool()
         && (has_loudnorm || distinct_audio_input);
+    let loudnorm_shared_fixed_pool = !caps.shortest_video_early_release
+        && !audio_copied
+        && qsv.capabilities.requires_fixed_pool()
+        && has_loudnorm
+        && expected_audio_shares_demuxer(
+            ffmpeg_info,
+            Some(accel),
+            distinct_audio_input,
+            audio_reopens_on_fixed_qsv,
+            has_loudnorm,
+        );
     let qsv_mpeg2 = source.codec == "mpeg2video" && !expected_hw_decode(ffmpeg_info, accel, source);
-    windows_fixed_pool || shortest_fixed_pool || qsv_mpeg2
+    windows_fixed_pool || shortest_fixed_pool || loudnorm_shared_fixed_pool || qsv_mpeg2
 }
 
 fn expected_encoder(
@@ -2854,6 +3023,7 @@ pub fn assert_accel_usage(
     audio_copied: bool,
     has_loudnorm: bool,
     distinct_audio_input: bool,
+    audio_reopens_on_fixed_qsv: bool,
     args: &[impl AsRef<str>],
 ) {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
@@ -2880,6 +3050,7 @@ pub fn assert_accel_usage(
         audio_copied,
         has_loudnorm,
         distinct_audio_input,
+        audio_reopens_on_fixed_qsv,
     );
     let expect_hw_decode =
         !expect_software_fallback && expected_hw_decode(ffmpeg_info, accel, source);

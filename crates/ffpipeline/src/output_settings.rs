@@ -7,7 +7,7 @@ use crate::hw_accel::HardwareAccel;
 use crate::output_format::OutputFormat;
 use crate::pipeline::{AudioFormat, EncodeFormat, Hz, Kbps, PtsOffset, VideoFormat};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputSettings {
     pub audio: AudioOutputSettings,
     pub video: VideoOutputSettings,
@@ -47,14 +47,14 @@ impl Default for CopyPolicy<String> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VideoOutputSettings {
     /// `None` always transcodes
     pub copy: Option<CopyPolicy<VideoFormat>>,
     pub transcode: VideoTranscodeSettings,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VideoTranscodeSettings {
     pub format: EncodeFormat,
     pub bit_depth: u8,
@@ -67,7 +67,7 @@ pub struct VideoTranscodeSettings {
     pub filter_options: VideoFilterOptions,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct VideoFilterOptions {
     pub bwdif: BwdifOptions,
     pub bwdif_cuda: BwdifCudaOptions,
@@ -109,7 +109,7 @@ pub struct BwdifVulkanOptions {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LibplaceboOptions {
     pub tonemapping: Option<String>,
     pub shader_cache: Option<PathBuf>,
@@ -131,17 +131,17 @@ impl LibplaceboOptions {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ScaleOptions {
     pub flags: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TonemapOptions {
     pub tonemap: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TonemapOpenclOptions {
     pub tonemap: Option<String>,
 }
@@ -166,14 +166,14 @@ pub struct YadifVideoToolboxOptions {
     pub mode: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AudioOutputSettings {
     /// `None` always transcodes
     pub copy: Option<CopyPolicy<String>>,
     pub transcode: AudioTranscodeSettings,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AudioTranscodeSettings {
     pub format: AudioFormat,
     pub bitrate: Option<Kbps>,
@@ -200,7 +200,7 @@ impl Default for AudioLoudnessSettings {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SubtitleMode {
     Burn,
     Convert,

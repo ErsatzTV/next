@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - 1080i to 1080p software transcoding can fall below realtime on low-power Intel CPUs; use ErsatzTV-ffmpeg or target 720p
 
 ### Fixed
+- Fix high RAM and VRAM usage during transcodes with loudness normalization
+- QSV: fix audio truncation and missing audio on short clips with loudness normalization
 - Fix full-range watermarks shifting contrast on uploaded SDR video with hardware overlays
 - CUDA: fix overlays failing on full-range video decoded in hardware
 - VideoToolbox: fix crushed blacks and clipped highlights from full-range sources
