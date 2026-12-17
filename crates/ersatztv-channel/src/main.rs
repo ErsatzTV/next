@@ -234,6 +234,10 @@ async fn run(args: Args) -> Result<(), ChannelError> {
             )
             .await?;
 
+            if let Some(warning) = ffmpeg_info.conservative_warning() {
+                log::warn!("{warning}");
+            }
+
             log::debug!("{:?}", ffmpeg_info);
 
             hw_accel.await;

@@ -7,10 +7,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 ### Added
+- Support stock FFmpeg `n9.1` with conservative compatibility fallbacks
+  - Other FFmpeg versions and downstream builds are best-effort; ErsatzTV-ffmpeg remains recommended
+  - Channels log a startup warning when using a build without full ErsatzTV capabilities
+- Report FFmpeg `profile`, `limitations`, `recommended_version`, and `recommended_url` in `describe --probe`
 - Disable B-frames with `normalization.video.b_frames: false` (channel config 0.1.9)
   - Copied video keeps the source's B-frames
-  - QSV HEVC still emits low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices
-- Report missing ffmpeg encoders, decoders and filters before starting a transcode
+  - QSV and Intel VAAPI HEVC still emit low-delay B-slices (no reordering); use H.264 for decoders that reject B-slices
+
+### Changed
+- Fall back to software video encoding when FFmpeg lacks the selected hardware encoder
+- Fail items with a named error when FFmpeg lacks a required encoder, decoder, or filter
+- QSV: transcode MPEG-2 in software when hardware MPEG-2 decode is unavailable
+  - Applies on both stock and pinned FFmpeg builds to avoid failures on repeated-field sources
+  - 1080i to 1080p software transcoding can fall below realtime on low-power Intel CPUs; use ErsatzTV-ffmpeg or target 720p
+
+### Fixed
+- Fix full-range watermarks shifting contrast on uploaded SDR video with hardware overlays
+- CUDA: fix overlays failing on full-range video decoded in hardware
+- VideoToolbox: fix crushed blacks and clipped highlights from full-range sources
+  - Full-range SDR sources decode in software
 
 ## [0.2.11] - 2026-12-11
 ### Added

@@ -58,7 +58,7 @@ Finally, there are configuration examples under [examples](examples):
 
 ### Prerequisites
 
-- **ErsatzTV's ffmpeg build.** Use `ffmpeg` and `ffprobe` from [ErsatzTV-ffmpeg](https://github.com/ErsatzTV/ErsatzTV-ffmpeg/releases/latest), either in your `PATH` or referenced by absolute path in `channel.json`. It carries patches and fixes that this project relies on; stock or distro ffmpeg builds are not supported. The Docker image already includes it.
+- **FFmpeg (`ffmpeg` and `ffprobe`).** The pinned [ErsatzTV-ffmpeg](https://github.com/ErsatzTV/ErsatzTV-ffmpeg/releases) release listed in each Next release's notes (and printed by `ersatztv-channel describe --probe` alongside the detected `profile` and `limitations`) is recommended and release-tested, and is already included in the Docker image. Stock FFmpeg `n9.1` is also supported with conservative compatibility settings (other versions and downstream builds are best-effort); builds that do not report ErsatzTV behavior capabilities log a startup warning with the recommended release link and fall back to software for paths that rely on ErsatzTV-ffmpeg patches.
 
 ### Install
 

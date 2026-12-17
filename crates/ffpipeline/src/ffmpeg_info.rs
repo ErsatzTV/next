@@ -14,6 +14,54 @@ use crate::error::FFPipelineError;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+const FFMPEG_PIN_JSON: &str = include_str!("../../../.github/ffmpeg.json");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegPin {
+    pub tag: String,
+    pub repo: &'static str,
+    pub url: String,
+}
+
+impl FfmpegPin {
+    /// Must match `.github/scripts/ffmpeg-pin.sh`: `X.Y[.Z]-N` or `X.Y[.Z]-<sha8>-develop`.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let is_series = |s: &str| {
+            let mut parts = s.split('.');
+            let count = parts.clone().count();
+            (count == 2 || count == 3)
+                && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+
+        if let Some(stem) = tag.strip_suffix("-develop") {
+            let (series, sha8) = stem.split_once('-')?;
+            if !is_series(series)
+                || sha8.len() != 8
+                || !sha8.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+            let repo = "ErsatzTV/ffmpeg-develop-builds";
+            return Some(Self {
+                tag: tag.to_string(),
+                repo,
+                url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+            });
+        }
+
+        let (series, rev) = tag.split_once('-')?;
+        if !is_series(series) || rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let repo = "ErsatzTV/ErsatzTV-ffmpeg";
+        Some(Self {
+            tag: tag.to_string(),
+            repo,
+            url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        })
+    }
+}
+
 /// 9.1-2 shipped before `-etv_capabilities`.
 const LEGACY_9_1_2_VERSION_TOKENS: &[&str] = &["n9.1-etv.2", "9.1-etv.2"];
 
@@ -24,6 +72,13 @@ struct EtvCapabilitiesReport {
     schema_version: u32,
     capabilities: Vec<String>,
 }
+
+static FFMPEG_PIN: LazyLock<FfmpegPin> = LazyLock::new(|| {
+    let json: serde_json::Value =
+        serde_json::from_str(FFMPEG_PIN_JSON).expect("valid .github/ffmpeg.json");
+    let tag = json["tag"].as_str().expect("tag in .github/ffmpeg.json");
+    FfmpegPin::from_tag(tag).expect("recognized tag format in .github/ffmpeg.json")
+});
 
 static KNOWN_ACCELS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| KnownHardwareAccel::iter().map(|x| x.into()).collect());
@@ -434,6 +489,105 @@ impl FfmpegCapabilities {
         }
         Self::conservative()
     }
+
+    pub fn compatibility_limitations(&self, hw: &AvailableHardware) -> Vec<String> {
+        let mut keys: Vec<&'static str> = Vec::new();
+
+        if !self.paced_input_handles_sparse_subtitles {
+            keys.push("bitmap_subtitles_reopen_input");
+        }
+        if hw.qsv {
+            if !self.qsv_decode_reliable {
+                keys.push("qsv_software_decode");
+                if hw.qsv_mpeg2_decode {
+                    keys.push("qsv_mpeg2_software_transcode");
+                }
+            }
+            if hw.qsv_fixed_pool
+                && ((cfg!(target_os = "windows") && !self.qsv_fixed_pool_d3d11_reliable)
+                    || !self.shortest_schedules_separate_inputs)
+            {
+                keys.push("qsv_fixed_pool_software_transcode");
+            }
+            if !self.skipped_picture_captions_reliable {
+                keys.push("qsv_captioned_h264_software_encode");
+            }
+        }
+        if hw.vaapi {
+            if !self.vaapi_libplacebo_tonemap_safe {
+                keys.push("vaapi_libplacebo_tonemap_disabled");
+            }
+            if hw.vaapi_radeonsi && !self.vaapi_hevc_surface_alignment {
+                keys.push("vaapi_radeonsi_software_hevc_encode");
+            }
+            if !self.skipped_picture_captions_reliable {
+                keys.push("vaapi_captioned_h264_software_encode");
+            }
+        }
+        if hw.cuda {
+            if !self.hw_overlay_honors_visible_size {
+                keys.push("cuda_software_overlay");
+            }
+            if !self.cuda_pad_extended_formats {
+                keys.push("cuda_limited_pad_formats");
+            }
+        }
+        if hw.amf {
+            if !self.amf_decode_reliable {
+                keys.push("amf_software_decode");
+            }
+            if !self.amf_vpp_reliable {
+                keys.push("amf_software_processing");
+            }
+            if !self.amf_hevc_metadata_reliable {
+                keys.push("amf_hevc_metadata_software_encode");
+            }
+        }
+        if hw.videotoolbox {
+            if !self.videotoolbox_caption_sei_reliable {
+                keys.push("videotoolbox_captioned_software_encode");
+            }
+            if cfg!(target_arch = "x86_64") && !self.videotoolbox_hw_decode_fallback_reliable {
+                keys.push("videotoolbox_x86_high_ref_h264_software_decode");
+            }
+        }
+        if hw.vulkan {
+            if hw.vulkan_coincide && !self.vulkan_temporal_filter_lock_safe {
+                keys.push("vulkan_coincide_software_deinterlace");
+            }
+            if !self.scale_vulkan_honors_frame_size {
+                keys.push("vulkan_scale_fallback_disabled");
+            }
+        }
+        if hw.rkmpp {
+            if !self.rkmpp_forced_idr_exact {
+                keys.push("rkmpp_low_delay_forced_idr");
+            }
+            if !self.rkmpp_nv15_swscale_safe {
+                keys.push("rkmpp_10bit_software_decode");
+            }
+        }
+
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter().map(String::from).collect()
+    }
+}
+
+/// Scopes `describe --probe` limitations to accels on the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AvailableHardware {
+    pub amf: bool,
+    pub cuda: bool,
+    pub qsv: bool,
+    pub qsv_fixed_pool: bool,
+    pub qsv_mpeg2_decode: bool,
+    pub rkmpp: bool,
+    pub vaapi: bool,
+    pub vaapi_radeonsi: bool,
+    pub videotoolbox: bool,
+    pub vulkan: bool,
+    pub vulkan_coincide: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -567,6 +721,10 @@ impl FfmpegInfo {
         })
     }
 
+    pub fn pinned() -> &'static FfmpegPin {
+        &FFMPEG_PIN
+    }
+
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
@@ -577,6 +735,30 @@ impl FfmpegInfo {
 
     pub fn capabilities(&self) -> &FfmpegCapabilities {
         &self.capabilities
+    }
+
+    pub fn compatibility_limitations(&self, hw: &AvailableHardware) -> Vec<String> {
+        self.capabilities.compatibility_limitations(hw)
+    }
+
+    pub fn conservative_warning(&self) -> Option<String> {
+        let pin = Self::pinned();
+        let detected = self.version.as_deref().unwrap_or("(unknown version)");
+        match self.behavior_profile {
+            FfmpegBehaviorProfile::Full => None,
+            FfmpegBehaviorProfile::Partial => Some(format!(
+                "FFmpeg {detected} does not report all behavior capabilities expected by this Next \
+                 release (recommended: ErsatzTV-ffmpeg {}), so some compatibility fallbacks are \
+                 active. {}",
+                pin.tag, pin.url
+            )),
+            FfmpegBehaviorProfile::Conservative => Some(format!(
+                "FFmpeg {detected} does not report ErsatzTV behavior capabilities (recommended: \
+                 ErsatzTV-ffmpeg {}), so conservative compatibility settings are active and some \
+                 hardware acceleration paths may be unavailable. {}",
+                pin.tag, pin.url
+            )),
+        }
     }
 
     pub fn with_capabilities(mut self, capabilities: FfmpegCapabilities) -> Self {
@@ -1316,6 +1498,7 @@ vpp_qsv AVOptions:
         assert_eq!(info.version(), Some("n9.1-etv.dev.deadbeef"));
         assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Full);
         assert_eq!(info.capabilities(), &FfmpegCapabilities::all());
+        assert_eq!(info.conservative_warning(), None);
     }
 
     #[cfg(unix)]
@@ -1338,5 +1521,200 @@ vpp_qsv AVOptions:
         assert_eq!(info.version(), Some("n9.1-etv.2"));
         assert_eq!(info.behavior_profile(), FfmpegBehaviorProfile::Full);
         assert_eq!(info.capabilities(), &FfmpegCapabilities::etv_9_1_2());
+        assert_eq!(info.conservative_warning(), None);
+    }
+
+    #[test]
+    fn pinned_metadata_matches_ffmpeg_json_and_develop_format() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/ffmpeg.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tag = json["tag"].as_str().expect("tag in .github/ffmpeg.json");
+        let expected = FfmpegPin::from_tag(tag).expect("recognized tag in .github/ffmpeg.json");
+
+        let pin = FfmpegInfo::pinned();
+        assert_eq!(pin, &expected);
+
+        let release = FfmpegPin::from_tag("9.1-2").expect("release tag");
+        assert_eq!(release.repo, "ErsatzTV/ErsatzTV-ffmpeg");
+        assert_eq!(
+            release.url,
+            "https://github.com/ErsatzTV/ErsatzTV-ffmpeg/releases/tag/9.1-2"
+        );
+
+        let dev = FfmpegPin::from_tag("9.1-43afced5-develop").expect("develop tag");
+        assert_eq!(dev.repo, "ErsatzTV/ffmpeg-develop-builds");
+        assert_eq!(
+            dev.url,
+            "https://github.com/ErsatzTV/ffmpeg-develop-builds/releases/tag/9.1-43afced5-develop"
+        );
+
+        assert!(FfmpegPin::from_tag("8.1.2-1dee3b3b-develop").is_some());
+        assert_eq!(FfmpegPin::from_tag("latest"), None);
+        assert_eq!(FfmpegPin::from_tag("9.1"), None);
+        assert_eq!(FfmpegPin::from_tag("9.1-ZZZZZZZZ-develop"), None);
+    }
+
+    #[test]
+    fn compatibility_limitations_are_empty_for_pinned_and_scoped_for_conservative() {
+        let all_hw = AvailableHardware {
+            amf: true,
+            cuda: true,
+            qsv: true,
+            qsv_fixed_pool: true,
+            qsv_mpeg2_decode: true,
+            rkmpp: true,
+            vaapi: true,
+            vaapi_radeonsi: true,
+            videotoolbox: true,
+            vulkan: true,
+            vulkan_coincide: true,
+        };
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&all_hw)
+                .is_empty()
+        );
+
+        let none = FfmpegCapabilities::conservative()
+            .compatibility_limitations(&AvailableHardware::default());
+        assert_eq!(none, vec!["bitmap_subtitles_reopen_input"]);
+
+        let modern_intel =
+            FfmpegCapabilities::conservative().compatibility_limitations(&AvailableHardware {
+                qsv: true,
+                qsv_fixed_pool: false,
+                qsv_mpeg2_decode: true,
+                vaapi: true,
+                vaapi_radeonsi: false,
+                ..AvailableHardware::default()
+            });
+        assert!(modern_intel.contains(&String::from("qsv_software_decode")));
+        assert!(modern_intel.contains(&String::from("qsv_mpeg2_software_transcode")));
+        assert!(modern_intel.contains(&String::from("vaapi_libplacebo_tonemap_disabled")));
+        assert!(!modern_intel.contains(&String::from("qsv_fixed_pool_software_transcode")));
+        assert!(!modern_intel.contains(&String::from("vaapi_radeonsi_software_hevc_encode")));
+        assert!(!modern_intel.contains(&String::from("cuda_software_overlay")));
+        assert!(!modern_intel.contains(&String::from("amf_software_decode")));
+        assert!(!modern_intel.contains(&String::from("amf_software_processing")));
+
+        let mut sorted = modern_intel.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(modern_intel, sorted);
+    }
+
+    #[test]
+    fn compatibility_limitations_distinguish_amf_decode_vpp_and_hevc_metadata() {
+        let amf_hw = AvailableHardware {
+            amf: true,
+            ..AvailableHardware::default()
+        };
+
+        for decode in [false, true] {
+            for vpp in [false, true] {
+                for hevc_metadata in [false, true] {
+                    let caps = FfmpegCapabilities {
+                        amf_decode_reliable: decode,
+                        amf_vpp_reliable: vpp,
+                        amf_hevc_metadata_reliable: hevc_metadata,
+                        ..FfmpegCapabilities::all()
+                    };
+                    let mut expected = Vec::new();
+                    if !hevc_metadata {
+                        expected.push("amf_hevc_metadata_software_encode");
+                    }
+                    if !decode {
+                        expected.push("amf_software_decode");
+                    }
+                    if !vpp {
+                        expected.push("amf_software_processing");
+                    }
+                    expected.sort_unstable();
+
+                    assert_eq!(
+                        caps.compatibility_limitations(&amf_hw),
+                        expected,
+                        "decode={decode}, vpp={vpp}, hevc_metadata={hevc_metadata}"
+                    );
+                    assert!(
+                        caps.compatibility_limitations(&AvailableHardware::default())
+                            .is_empty(),
+                        "AMF keys must not be emitted when AMF hardware is unavailable"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_limitations_scope_qsv_mpeg2_to_profile_and_device_decode() {
+        let with_mpeg2 = AvailableHardware {
+            qsv: true,
+            qsv_mpeg2_decode: true,
+            ..AvailableHardware::default()
+        };
+        let without_mpeg2 = AvailableHardware {
+            qsv: true,
+            qsv_mpeg2_decode: false,
+            ..AvailableHardware::default()
+        };
+
+        let no_qsv_decode = FfmpegCapabilities {
+            qsv_decode_reliable: false,
+            ..FfmpegCapabilities::all()
+        };
+        assert_eq!(
+            no_qsv_decode.compatibility_limitations(&with_mpeg2),
+            vec!["qsv_mpeg2_software_transcode", "qsv_software_decode"]
+        );
+        assert_eq!(
+            no_qsv_decode.compatibility_limitations(&without_mpeg2),
+            vec!["qsv_software_decode"]
+        );
+
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&with_mpeg2)
+                .is_empty()
+        );
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&without_mpeg2)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conservative_warning_includes_detected_version_and_exact_pin_url() {
+        let mut full = FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::all());
+        full.version = Some(String::from("n9.1-etv.3"));
+        assert_eq!(full.conservative_warning(), None);
+
+        let (partial_caps, _) = FfmpegCapabilities::from_names(["qsv_decode_reliable"]);
+        let mut partial = FfmpegInfo::software_defaults().with_capabilities(partial_caps);
+        partial.version = Some(String::from("n9.1-custom"));
+        let pin = FfmpegInfo::pinned();
+        let partial_msg = partial
+            .conservative_warning()
+            .expect("warning on partial capabilities");
+        assert!(partial_msg.contains("FFmpeg n9.1-custom"), "{partial_msg}");
+        assert!(partial_msg.contains(&pin.tag), "{partial_msg}");
+        assert!(partial_msg.contains(&pin.url), "{partial_msg}");
+
+        let mut stock =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+        stock.version = Some(String::from("n9.1"));
+        let msg = stock.conservative_warning().expect("warning on stock");
+        assert!(msg.contains("FFmpeg n9.1"), "{msg}");
+        assert!(msg.contains(&pin.tag), "{msg}");
+        assert!(msg.contains(&pin.url), "{msg}");
+
+        let unknown =
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+        let msg = unknown
+            .conservative_warning()
+            .expect("warning on unknown version");
+        assert!(msg.contains("(unknown version)"), "{msg}");
     }
 }

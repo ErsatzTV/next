@@ -223,6 +223,16 @@
         "bit_depths"
       ]
     },
+    "FfmpegProfile": {
+      "title": "FfmpegProfile",
+      "description": "Compatibility profile for the probed ffmpeg build.",
+      "type": "string",
+      "enum": [
+        "conservative",
+        "partial",
+        "full"
+      ]
+    },
     "FfmpegRuntime": {
       "title": "FfmpegRuntime",
       "type": "object",
@@ -234,12 +244,31 @@
             "type": "string"
           }
         },
+        "limitations": {
+          "description": "Sorted, unique limitation keys applied beyond `accels`. Empty when `profile` is `full`;\nconsumers must tolerate unknown keys.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "path": {
           "description": "Path from the channel config, or `ffmpeg` (found on `PATH`) when it sets none.",
           "type": "string"
         },
+        "profile": {
+          "description": "Compatibility profile based on this build's reported capabilities, independent of\n`recommended_version`.",
+          "$ref": "#/$defs/FfmpegProfile"
+        },
+        "recommended_url": {
+          "description": "Release page URL for `recommended_version`.",
+          "type": "string"
+        },
+        "recommended_version": {
+          "description": "Recommended ErsatzTV-ffmpeg release tag for this Next build, e.g. `9.1-2`.",
+          "type": "string"
+        },
         "version": {
-          "description": "Version from `ffmpeg -version`, e.g. `n8.1.2-etv.4`, or `null` when it couldn't be read.",
+          "description": "Version from `ffmpeg -version`, e.g. `n9.1-etv.2`, or `null` when it couldn't be read.",
           "type": [
             "string",
             "null"
@@ -248,7 +277,11 @@
       },
       "required": [
         "path",
-        "hwaccels"
+        "profile",
+        "recommended_version",
+        "recommended_url",
+        "hwaccels",
+        "limitations"
       ]
     },
     "OutputFiles": {
@@ -290,7 +323,7 @@
       "type": "object",
       "properties": {
         "accels": {
-          "description": "One entry per probe of every accel this build can probe here, selected or not. VAAPI appears\nonce per render node and driver; the others once. `configured` marks the config's entry.",
+          "description": "Hardware capabilities probed per accel on this host, selected or not; FFmpeg\ncompatibility restrictions are reported in `ffmpeg.limitations`. VAAPI appears once per\nrender node and driver; the others once. `configured` marks the config's entry.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/AccelRuntime"
