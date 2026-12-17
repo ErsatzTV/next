@@ -19,7 +19,7 @@ use crate::hw_accel::{HardwareAccel, HwAccel};
 use crate::input::LavfiInputSource;
 use crate::input::LocalInputSource;
 use crate::input::{FfmpegInputArgs, HttpInputSource, InputSettings};
-use crate::input::{InputSource, RtspInputSource};
+use crate::input::{InputSource, LiveStreamInputSource};
 use crate::output_settings::OutputSettings;
 use crate::pipeline::{EncodeFormat, predict_copy_decisions, qsv_software_fallback_reason};
 
@@ -449,7 +449,7 @@ impl Probeable for HttpInputSource {
     }
 }
 
-impl Probeable for RtspInputSource {
+impl Probeable for LiveStreamInputSource {
     async fn probe(&self, probe_deps: &ProbeDeps<'_>) -> Result<ProbeResult, FFPipelineError> {
         let path = self.input_path().ok_or(FFPipelineError::ProbeFailed)?;
         probe_with_args(probe_deps.ffprobe_path, &path, &self.args_for_input()).await

@@ -200,8 +200,14 @@ pub struct HttpInputOptions {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct RtspInputOptions {
+pub struct LiveStreamInputOptions {
     pub timeout_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveStreamProtocol {
+    Rtsp,
+    Rtmp,
 }
 
 #[derive(Debug, Clone)]
@@ -269,9 +275,10 @@ impl HttpInputSource {
 }
 
 #[derive(Debug, Clone)]
-pub struct RtspInputSource {
+pub struct LiveStreamInputSource {
     pub uri: String,
-    pub options: RtspInputOptions,
+    pub protocol: LiveStreamProtocol,
+    pub options: LiveStreamInputOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -281,7 +288,7 @@ pub enum InputSource {
     Local(LocalInputSource),
     Lavfi(LavfiInputSource),
     Http(HttpInputSource),
-    Rtsp(RtspInputSource),
+    LiveStream(LiveStreamInputSource),
 }
 
 pub struct FfmpegInputRequestContext {
@@ -377,18 +384,21 @@ impl FfmpegInputArgs for HttpInputSource {
     }
 }
 
-impl FfmpegInputArgs for RtspInputSource {
+impl FfmpegInputArgs for LiveStreamInputSource {
     fn args_for_input(&self) -> ArgVec {
         let mut args: ArgVec = Vec::new();
 
+        // rtmp's -timeout is a listen timeout in seconds that implies -rtmp_listen 1
+        let (timeout_option, whitelist) = match self.protocol {
+            LiveStreamProtocol::Rtsp => ("-timeout", "file,rtp,rtsp,udp,tcp,tls,crypto"),
+            LiveStreamProtocol::Rtmp => ("-rw_timeout", "file,rtmp,rtmps,tcp,tls,crypto"),
+        };
+
         if let Some(timeout) = self.options.timeout_us {
-            args.extend(args!["-timeout", timeout.to_string()]);
+            args.extend(args![timeout_option, timeout.to_string()]);
         }
 
-        args.extend(args![
-            "-protocol_whitelist",
-            "file,rtp,rtsp,udp,tcp,tls,crypto"
-        ]);
+        args.extend(args!["-protocol_whitelist", whitelist]);
 
         args
     }
