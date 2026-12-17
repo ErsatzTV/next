@@ -118,21 +118,35 @@ impl HwAccel for Qsv {
 
     fn codec_for_format(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         _bit_depth: u8,
         _video_size: Option<FrameSize>,
-        _video_stream: Option<&ProbeResultVideoStream>,
+        video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         match format {
-            EncodeFormat::H264 => Some(VideoCodec {
-                codec_name: "h264_qsv",
-                options: args!["-low_power", "0", "-look_ahead", "0", "-forced_idr", "1"],
-                preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
-                preferred_pixel_format_10bit: Some(PixelFormat::P010),
-                preferred_surface: FrameSurface::Qsv,
-                also_accepts: &[],
-            }),
+            EncodeFormat::H264 => {
+                if !ffmpeg_info.capabilities().skipped_picture_captions_reliable
+                    && video_stream.is_some_and(|s| {
+                        s.closed_captions == Some(true)
+                            && matches!(s.codec.as_str(), "mpeg2video" | "hevc")
+                    })
+                {
+                    log::debug!(
+                        "falling back from h264_qsv to software for captioned MPEG-2/HEVC input"
+                    );
+                    return None;
+                }
+
+                Some(VideoCodec {
+                    codec_name: "h264_qsv",
+                    options: args!["-low_power", "0", "-look_ahead", "0", "-forced_idr", "1"],
+                    preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
+                    preferred_pixel_format_10bit: Some(PixelFormat::P010),
+                    preferred_surface: FrameSurface::Qsv,
+                    also_accepts: &[],
+                })
+            }
             EncodeFormat::Hevc => Some(VideoCodec {
                 codec_name: "hevc_qsv",
                 options: args![
@@ -881,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn conservative_build_disables_qsv_decode() {
+    fn conservative_build_disables_qsv_decode_and_captioned_h264_encode() {
         use crate::ffmpeg_info::FfmpegCapabilities;
         use crate::probe::{CodecType, ProbeResultColorParams};
 
@@ -889,7 +903,7 @@ mod tests {
         qsv.capabilities
             .supported_decoders
             .insert(VideoFormat::H264, vec![8]);
-        let stream = ProbeResultVideoStream {
+        let mut stream = ProbeResultVideoStream {
             stream_index: 0,
             codec: String::from("h264"),
             codec_type: CodecType::Video,
@@ -904,6 +918,8 @@ mod tests {
             color_params: ProbeResultColorParams::default(),
             field_order: None,
             rotation: None,
+            closed_captions: Some(true),
+            refs: None,
         };
 
         let conservative = FfmpegInfo::default();
@@ -914,5 +930,24 @@ mod tests {
 
         assert!(qsv.make_decoder(&conservative, &stream).is_none());
         assert!(qsv.make_decoder(&pinned, &stream).is_some());
+
+        // 0023/0042 don't affect H.264
+        assert!(
+            qsv.codec_for_format(&conservative, &EncodeFormat::H264, 8, None, Some(&stream))
+                .is_some()
+        );
+
+        for codec in ["mpeg2video", "hevc"] {
+            stream.codec = codec.to_owned();
+            assert!(
+                qsv.codec_for_format(&conservative, &EncodeFormat::H264, 8, None, Some(&stream))
+                    .is_none(),
+                "{codec} with closed captions should fall back from h264_qsv"
+            );
+            assert!(
+                qsv.codec_for_format(&pinned, &EncodeFormat::H264, 8, None, Some(&stream))
+                    .is_some()
+            );
+        }
     }
 }

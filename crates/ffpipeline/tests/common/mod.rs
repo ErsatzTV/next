@@ -22,8 +22,8 @@ use ffpipeline::pipeline::{
     generate_pipeline,
 };
 use ffpipeline::probe::{
-    ProbeDeps, ProbeResult, ProbeResultAudioStream, ProbeResultStream, ProbeResultVideoStream,
-    Probeable,
+    FrameMetadataProbeOutcome, ProbeDeps, ProbeResult, ProbeResultAudioStream, ProbeResultStream,
+    ProbeResultVideoStream, Probeable, needs_frame_metadata_probe, probe_stream_frame_metadata,
 };
 use time::OffsetDateTime;
 use tokio::sync::OnceCell;
@@ -238,7 +238,7 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
     let video_size = test_case.params.video_size;
     let scaling_mode = test_case.params.scaling_mode;
     let disabled_filters = std::mem::take(&mut test_case.params.disabled_filters);
-    let source_video = probe
+    let mut source_video = probe
         .streams
         .iter()
         .find_map(|s| match s {
@@ -306,6 +306,32 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
         let accel = output.accel.as_ref().and_then(|a| a.known_accel());
         Cow::Owned(load_ffmpeg_info(&test_env.ffmpeg, &all_disabled, accel).await)
     };
+
+    if let Some(stream_index) = needs_frame_metadata_probe(&ffmpeg_info, &input, &output) {
+        let deps = ProbeDeps {
+            ffmpeg_path: &test_env.ffmpeg,
+            ffprobe_path: &test_env.ffprobe,
+        };
+        if let FrameMetadataProbeOutcome::Probed(meta) = probe_stream_frame_metadata(
+            &deps,
+            &input.video_input.input_source,
+            stream_index,
+            input.video_input.in_point,
+        )
+        .await
+        {
+            source_video.closed_captions = source_video.closed_captions.or(meta.closed_captions);
+            source_video.refs = source_video.refs.or(meta.refs);
+            for stream in &mut input.video_input.probe_result.streams {
+                if let ProbeResultStream::Video(v) = stream
+                    && v.stream_index == stream_index
+                {
+                    v.closed_captions = v.closed_captions.or(meta.closed_captions);
+                    v.refs = v.refs.or(meta.refs);
+                }
+            }
+        }
+    }
 
     let has_loudnorm = output.audio.transcode.loudness.is_some();
     let distinct_audio_input = input_has_distinct_audio(&input);
@@ -799,6 +825,8 @@ pub async fn run_loudnorm_canvas_test(test_env: &TestEnv, accel: Option<Hardware
                 color_params: Default::default(),
                 field_order: None,
                 rotation: None,
+                closed_captions: None,
+                refs: None,
             }))],
             duration: None,
             format_name: Some("lavfi".to_owned()),
@@ -2697,6 +2725,13 @@ fn expected_hw_decode(
             if !is_hdr && source.color_params.color_range.as_deref() == Some("pc") {
                 return false;
             }
+            if cfg!(target_arch = "x86_64")
+                && !caps.videotoolbox_hw_decode_fallback_reliable
+                && source.codec == "h264"
+                && source.refs.is_some_and(|r| r >= 11)
+            {
+                return false;
+            }
             accel.can_decode_stream(source)
         }
         HardwareAccel::Qsv(_) => {
@@ -2735,6 +2770,7 @@ fn expected_software_fallback(
 fn expected_encoder(
     ffmpeg_info: &FfmpegInfo,
     accel: &HardwareAccel,
+    source: &ProbeResultVideoStream,
     source_is_hdr: bool,
     format: EncodeFormat,
     bit_depth: u8,
@@ -2749,30 +2785,48 @@ fn expected_encoder(
         return software;
     }
 
+    let caps = ffmpeg_info.capabilities();
+    let captioned_mpeg2_or_hevc = source.closed_captions == Some(true)
+        && matches!(source.codec.as_str(), "mpeg2video" | "hevc");
+
     let hw_codec = match (accel, format) {
         (HardwareAccel::Amf(_), EncodeFormat::H264) => Some("h264_amf"),
         (HardwareAccel::Amf(_), EncodeFormat::Hevc)
-            if !ffmpeg_info.capabilities().amf_hevc_metadata_reliable && source_is_hdr =>
+            if !caps.amf_hevc_metadata_reliable && source_is_hdr =>
         {
             None
         }
         (HardwareAccel::Amf(_), EncodeFormat::Hevc) => Some("hevc_amf"),
         (HardwareAccel::Cuda(_), EncodeFormat::H264) => Some("h264_nvenc"),
         (HardwareAccel::Cuda(_), EncodeFormat::Hevc) => Some("hevc_nvenc"),
+        (HardwareAccel::Qsv(_), EncodeFormat::H264)
+            if !caps.skipped_picture_captions_reliable && captioned_mpeg2_or_hevc =>
+        {
+            None
+        }
         (HardwareAccel::Qsv(_), EncodeFormat::H264) => Some("h264_qsv"),
         (HardwareAccel::Qsv(_), EncodeFormat::Hevc) => Some("hevc_qsv"),
         (HardwareAccel::Qsv(_), EncodeFormat::Mpeg2Video) => Some("mpeg2_qsv"),
         (HardwareAccel::Rkmpp(_), EncodeFormat::H264) if bit_depth == 8 => Some("h264_rkmpp"),
         (HardwareAccel::Rkmpp(_), EncodeFormat::Hevc) if bit_depth == 8 => Some("hevc_rkmpp"),
+        (HardwareAccel::Vaapi(_), EncodeFormat::H264)
+            if !caps.skipped_picture_captions_reliable && captioned_mpeg2_or_hevc =>
+        {
+            None
+        }
         (HardwareAccel::Vaapi(_), EncodeFormat::H264) => Some("h264_vaapi"),
         (HardwareAccel::Vaapi(vaapi), EncodeFormat::Hevc)
-            if !ffmpeg_info.capabilities().vaapi_hevc_surface_alignment
-                && vaapi.capabilities.is_mesa_radeonsi() =>
+            if !caps.vaapi_hevc_surface_alignment && vaapi.capabilities.is_mesa_radeonsi() =>
         {
             None
         }
         (HardwareAccel::Vaapi(_), EncodeFormat::Hevc) => Some("hevc_vaapi"),
         (HardwareAccel::Vaapi(_), EncodeFormat::Mpeg2Video) => Some("mpeg2_vaapi"),
+        (HardwareAccel::VideoToolbox(_), _)
+            if !caps.videotoolbox_caption_sei_reliable && source.closed_captions == Some(true) =>
+        {
+            None
+        }
         (HardwareAccel::VideoToolbox(_), EncodeFormat::H264) => Some("h264_videotoolbox"),
         (HardwareAccel::VideoToolbox(_), EncodeFormat::Hevc) => Some("hevc_videotoolbox"),
         (HardwareAccel::Vulkan(_), EncodeFormat::H264) => Some("h264_vulkan"),
@@ -2851,6 +2905,7 @@ pub fn assert_accel_usage(
     let expected = expected_encoder(
         ffmpeg_info,
         accel,
+        source,
         source_is_hdr,
         format,
         bit_depth,

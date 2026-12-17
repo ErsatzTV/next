@@ -253,7 +253,7 @@ impl HwAccel for Vaapi {
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
-        _video_stream: Option<&ProbeResultVideoStream>,
+        video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         let entrypoint = self.encode_entrypoint(format, bit_depth);
         let mut options = Vec::new();
@@ -267,6 +267,18 @@ impl HwAccel for Vaapi {
 
         match format {
             EncodeFormat::H264 => {
+                if !ffmpeg_info.capabilities().skipped_picture_captions_reliable
+                    && video_stream.is_some_and(|s| {
+                        s.closed_captions == Some(true)
+                            && matches!(s.codec.as_str(), "mpeg2video" | "hevc")
+                    })
+                {
+                    log::debug!(
+                        "falling back from h264_vaapi to software for captioned MPEG-2/HEVC input"
+                    );
+                    return None;
+                }
+
                 if self.capabilities.h264_needs_serial_encode() {
                     options.extend(args!["-async_depth", "1"]);
                 }
@@ -1136,8 +1148,9 @@ mod tests {
     }
 
     #[test]
-    fn conservative_build_gates_radeonsi_hevc() {
+    fn conservative_build_gates_radeonsi_hevc_and_captioned_h264() {
         use crate::ffmpeg_info::FfmpegCapabilities;
+        use crate::probe::{CodecType, ProbeResultColorParams};
 
         let conservative = FfmpegInfo::default();
         let pinned = FfmpegInfo {
@@ -1168,6 +1181,47 @@ mod tests {
         assert!(
             intel
                 .codec_for_format(&conservative, &EncodeFormat::Hevc, 8, None, None)
+                .is_some()
+        );
+
+        let captioned_mpeg2 = ProbeResultVideoStream {
+            stream_index: 0,
+            codec: String::from("mpeg2video"),
+            codec_type: CodecType::Video,
+            dv_profile: None,
+            profile: String::from("main"),
+            height: Some(480),
+            width: Some(720),
+            frame_rate: Default::default(),
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            pix_fmt: String::from("yuv420p"),
+            color_params: ProbeResultColorParams::default(),
+            field_order: None,
+            rotation: None,
+            closed_captions: Some(true),
+            refs: None,
+        };
+        assert!(
+            intel
+                .codec_for_format(
+                    &conservative,
+                    &EncodeFormat::H264,
+                    8,
+                    None,
+                    Some(&captioned_mpeg2)
+                )
+                .is_none()
+        );
+        assert!(
+            intel
+                .codec_for_format(
+                    &pinned,
+                    &EncodeFormat::H264,
+                    8,
+                    None,
+                    Some(&captioned_mpeg2)
+                )
                 .is_some()
         );
     }

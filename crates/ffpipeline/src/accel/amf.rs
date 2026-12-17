@@ -681,6 +681,8 @@ mod tests {
             color_params: Default::default(),
             field_order: None,
             rotation: None,
+            closed_captions: None,
+            refs: None,
         }
     }
 

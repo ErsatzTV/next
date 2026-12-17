@@ -2404,6 +2404,8 @@ mod tests {
                         color_params: Default::default(),
                         field_order: None,
                         rotation: None,
+                        closed_captions: None,
+                        refs: None,
                     },
                 )),
                 crate::probe::ProbeResultStream::Audio(crate::probe::ProbeResultAudioStream {
@@ -4173,6 +4175,8 @@ mod tests {
                         color_params: Default::default(),
                         field_order: None,
                         rotation: None,
+                        closed_captions: None,
+                        refs: None,
                     }))],
                 },
                 in_point: Duration::ZERO,
@@ -5409,5 +5413,153 @@ mod tests {
                 forbidden_filters: &["hwdownload"],
             },
         );
+    }
+
+    #[test]
+    fn conservative_frame_metadata_keeps_hw_when_unknown_and_falls_back_on_positive() {
+        use crate::accel::vaapi::Vaapi;
+        use crate::accel::video_toolbox::VideoToolbox;
+        use crate::capabilities::opencl::OpenCLCapabilities;
+        use crate::capabilities::vaapi::VaapiCapabilities;
+        use crate::capabilities::videotoolbox::VideoToolboxCapabilities;
+        use crate::ffmpeg_info::FfmpegCapabilities;
+        use libva_sys::{VA_ENTRYPOINT_ENC_SLICE, VA_PROFILE_H264_MAIN};
+
+        let mut vt_info = ffmpeg_info_with(&["libx264", "h264_videotoolbox", "aac"], &[]);
+        vt_info.hwaccels.insert(String::from("videotoolbox"));
+        let vt = HardwareAccel::VideoToolbox(VideoToolbox::new(VideoToolboxCapabilities {
+            supported_decoders: std::collections::HashSet::from([(VideoFormat::H264, 8)]),
+            supported_interlaced_decoders: Default::default(),
+            supported_encoders: std::collections::HashSet::from([(VideoFormat::H264, 8)]),
+        }));
+
+        for (closed_captions, expected_vcodec) in [
+            (Some(true), "libx264"),
+            (Some(false), "h264_videotoolbox"),
+            (None, "h264_videotoolbox"),
+        ] {
+            let mut input = multichannel_ac3_input("vt.mkv");
+            if let ProbeResultStream::Video(v) = &mut input.video_input.probe_result.streams[0] {
+                v.closed_captions = closed_captions;
+                v.refs = Some(4);
+            }
+            let mut output = stereo_output();
+            output.accel = Some(vt.clone());
+            let mut pipeline = Pipeline::full(&vt_info, input, output).unwrap();
+            pipeline.optimize().unwrap();
+            assert_eq!(
+                arg_value(&pipeline.args(), "-vcodec"),
+                Some(expected_vcodec),
+                "VT closed_captions={closed_captions:?}"
+            );
+        }
+
+        for (refs, expect_hwaccel) in [
+            (Some(16), !cfg!(target_arch = "x86_64")),
+            (Some(4), true),
+            (None, true),
+        ] {
+            let mut input = multichannel_ac3_input("vt_refs.mkv");
+            if let ProbeResultStream::Video(v) = &mut input.video_input.probe_result.streams[0] {
+                v.closed_captions = Some(false);
+                v.refs = refs;
+            }
+            let mut output = stereo_output();
+            output.accel = Some(vt.clone());
+            let mut pipeline = Pipeline::full(&vt_info, input, output).unwrap();
+            pipeline.optimize().unwrap();
+            assert_eq!(
+                arg_value(&pipeline.args(), "-hwaccel") == Some("videotoolbox"),
+                expect_hwaccel,
+                "VT refs={refs:?}"
+            );
+        }
+
+        let mut vaapi_info = ffmpeg_info_with(&["libx264", "h264_vaapi", "aac"], &[]);
+        vaapi_info.hwaccels.insert(String::from("vaapi"));
+        let vaapi = HardwareAccel::Vaapi(Vaapi {
+            device: String::from("/dev/dri/renderD128"),
+            driver: None,
+            capabilities: VaapiCapabilities {
+                vendor: String::from("Intel iHD"),
+                supported: std::collections::HashSet::from([(
+                    VA_PROFILE_H264_MAIN,
+                    VA_ENTRYPOINT_ENC_SLICE,
+                )]),
+                vpp_pixel_formats: std::collections::HashSet::from([libva_sys::VA_FOURCC_NV12]),
+                can_hdr_to_sdr_tonemap: Default::default(),
+                can_hdr_to_hdr_tonemap: Default::default(),
+                can_overlay: false,
+                rotation_flags: 0,
+                rate_control: Default::default(),
+                amd_encode_engine: None,
+                pci_device_id: None,
+            },
+            opencl_capabilities: OpenCLCapabilities {
+                va_api_sharing_device_count: 0,
+            },
+            vulkan_capabilities: None,
+            prefer_low_power: false,
+        });
+        for codec in ["mpeg2video", "hevc"] {
+            for (closed_captions, expected_vcodec) in [
+                (Some(true), "libx264"),
+                (Some(false), "h264_vaapi"),
+                (None, "h264_vaapi"),
+            ] {
+                let mut input = multichannel_ac3_input("vaapi.mkv");
+                if let ProbeResultStream::Video(v) = &mut input.video_input.probe_result.streams[0]
+                {
+                    v.codec = String::from(codec);
+                    v.closed_captions = closed_captions;
+                }
+                let mut output = stereo_output();
+                output.accel = Some(vaapi.clone());
+                let mut pipeline = Pipeline::full(&vaapi_info, input, output).unwrap();
+                pipeline.optimize().unwrap();
+                assert_eq!(
+                    arg_value(&pipeline.args(), "-vcodec"),
+                    Some(expected_vcodec),
+                    "VAAPI codec={codec} closed_captions={closed_captions:?}"
+                );
+            }
+        }
+
+        let mut qsv_info = ffmpeg_info_with(&["libx264", "h264_qsv", "aac"], &[]);
+        qsv_info.hwaccels.insert(String::from("qsv"));
+        let (partial_caps, _) = FfmpegCapabilities::from_names(["qsv_decode_reliable"]);
+        let qsv_partial = qsv_info.clone().with_capabilities(partial_caps);
+        let mut qsv = qsv_with_runtime((2, 17));
+        if let HardwareAccel::Qsv(q) = &mut qsv {
+            q.capabilities
+                .supported_decoders
+                .insert(VideoFormat::Mpeg2Video, vec![8]);
+            q.capabilities
+                .supported_encoders
+                .insert(VideoFormat::H264, vec![8]);
+        }
+        for (codec, info) in [("hevc", &qsv_info), ("mpeg2video", &qsv_partial)] {
+            for (closed_captions, expected_vcodec) in [
+                (Some(true), "libx264"),
+                (Some(false), "h264_qsv"),
+                (None, "h264_qsv"),
+            ] {
+                let mut input = multichannel_ac3_input("qsv.mkv");
+                if let ProbeResultStream::Video(v) = &mut input.video_input.probe_result.streams[0]
+                {
+                    v.codec = String::from(codec);
+                    v.closed_captions = closed_captions;
+                }
+                let mut output = stereo_output();
+                output.accel = Some(qsv.clone());
+                let mut pipeline = Pipeline::full(info, input, output).unwrap();
+                pipeline.optimize().unwrap();
+                assert_eq!(
+                    arg_value(&pipeline.args(), "-vcodec"),
+                    Some(expected_vcodec),
+                    "QSV codec={codec} closed_captions={closed_captions:?}"
+                );
+            }
+        }
     }
 }

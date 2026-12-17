@@ -10,13 +10,18 @@ use serde::{Deserialize, Serialize};
 use strum::EnumString;
 
 use crate::ArgVec;
+use crate::copy_decision::CopyDecision;
 use crate::error::FFPipelineError;
+use crate::ffmpeg_info::FfmpegInfo;
 use crate::frame_rate::FrameRate;
 use crate::frame_size::{is_unspecified_ratio, parse_aspect_ratio, storage_aspect_ratio};
+use crate::hw_accel::{HardwareAccel, HwAccel};
 use crate::input::LavfiInputSource;
 use crate::input::LocalInputSource;
-use crate::input::{FfmpegInputArgs, HttpInputSource};
+use crate::input::{FfmpegInputArgs, HttpInputSource, InputSettings};
 use crate::input::{InputSource, RtspInputSource};
+use crate::output_settings::OutputSettings;
+use crate::pipeline::{EncodeFormat, predict_copy_decisions, qsv_software_fallback_reason};
 
 static PGS_CODECS: &[&str] = &["hdmv_pgs_subtitle", "pgssub", "pgs"];
 
@@ -82,6 +87,8 @@ pub struct ProbeResultVideoStream {
     pub color_params: ProbeResultColorParams,
     pub field_order: Option<String>,
     pub rotation: Option<i32>,
+    pub closed_captions: Option<bool>,
+    pub refs: Option<u32>,
 }
 
 impl ProbeResultVideoStream {
@@ -255,6 +262,8 @@ struct ProbeOutputStream {
     color_transfer: Option<String>,
     color_primaries: Option<String>,
     field_order: Option<String>,
+    closed_captions: Option<u8>,
+    refs: Option<u32>,
     #[serde(default)]
     side_data_list: Vec<StreamSideData>,
 }
@@ -293,6 +302,32 @@ struct RotationProbeStream {
 struct RotationProbeOutput {
     #[serde(default)]
     streams: Vec<RotationProbeStream>,
+}
+
+#[derive(Deserialize)]
+struct FrameMetadataProbeStream {
+    closed_captions: Option<u8>,
+    refs: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct FrameMetadataProbeOutput {
+    #[serde(default)]
+    streams: Vec<FrameMetadataProbeStream>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamFrameMetadata {
+    pub closed_captions: Option<bool>,
+    pub refs: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMetadataProbeOutcome {
+    Probed(StreamFrameMetadata),
+    /// `-analyze_frames` is unknown (FFmpeg < 8.0).
+    Unsupported,
+    Failed,
 }
 
 fn has_hdr10_side_data(side_data_list: &[StreamSideData]) -> bool {
@@ -528,6 +563,8 @@ fn output_to_result(output_stream: &ProbeOutputStream) -> Option<ProbeResultStre
             },
             field_order: output_stream.field_order.clone(),
             rotation: Some(rotation_from_side_data(&output_stream.side_data_list)),
+            closed_captions: output_stream.closed_captions.map(|cc| cc != 0),
+            refs: output_stream.refs,
             frame_rate: FrameRate::parse(&output_stream.r_frame_rate.clone()?),
             sample_aspect_ratio: output_stream.sample_aspect_ratio.to_owned(),
             display_aspect_ratio: output_stream.display_aspect_ratio.to_owned(),
@@ -692,6 +729,194 @@ async fn probe_frame_hdr10_metadata(
     }
 }
 
+pub fn needs_frame_metadata_probe(
+    ffmpeg_info: &FfmpegInfo,
+    input: &InputSettings,
+    output: &OutputSettings,
+) -> Option<u32> {
+    if input.video_input.probe_result.is_still_image() {
+        return None;
+    }
+
+    let video_stream = input.select_video_stream().ok()?;
+    if video_stream.codec_type != CodecType::Video {
+        return None;
+    }
+
+    let copy = predict_copy_decisions(input, output).ok();
+    if copy
+        .as_ref()
+        .is_some_and(|d| d.video == Some(CopyDecision::Copy))
+    {
+        return None;
+    }
+
+    let accel = output.accel.as_ref()?;
+    let target_format = output.video.transcode.format;
+    let bit_depth = output.video.transcode.bit_depth;
+    let caps = ffmpeg_info.capabilities();
+
+    // must match `Pipeline::full` hardware encoder selection (without frame-metadata fallback)
+    let will_hw_encode = accel.can_encode(&target_format, bit_depth)
+        && accel
+            .codec_for_format(
+                ffmpeg_info,
+                &target_format,
+                bit_depth,
+                output.video.transcode.size,
+                None,
+            )
+            .is_some_and(|codec| ffmpeg_info.has_encoder(codec.codec_name));
+
+    let needed = match accel {
+        HardwareAccel::VideoToolbox(vt) => {
+            let needs_cc = !caps.videotoolbox_caption_sei_reliable
+                && will_hw_encode
+                && video_stream.closed_captions.is_none();
+            let needs_refs = cfg!(target_arch = "x86_64")
+                && !caps.videotoolbox_hw_decode_fallback_reliable
+                && video_stream.codec == "h264"
+                && vt.can_decode_stream(video_stream)
+                && video_stream.refs.is_none();
+            needs_cc || needs_refs
+        }
+        HardwareAccel::Vaapi(_) => {
+            !caps.skipped_picture_captions_reliable
+                && target_format == EncodeFormat::H264
+                && will_hw_encode
+                && matches!(video_stream.codec.as_str(), "mpeg2video" | "hevc")
+                && video_stream.closed_captions.is_none()
+        }
+        HardwareAccel::Qsv(qsv) => {
+            let audio_copy = copy
+                .as_ref()
+                .is_some_and(|d| d.audio == Some(CopyDecision::Copy));
+            let has_loudnorm = output.audio.transcode.loudness.is_some();
+            // must match `Pipeline::full` (missing audio becomes lavfi silence, a distinct input)
+            let silence = input.audio_input.silence_if_missing();
+            let audio_input = silence.as_ref().unwrap_or(&input.audio_input);
+            let distinct_audio_input =
+                audio_input.probe_result.path != input.video_input.probe_result.path;
+            if qsv_software_fallback_reason(
+                ffmpeg_info,
+                qsv,
+                video_stream,
+                audio_copy,
+                has_loudnorm,
+                distinct_audio_input,
+            )
+            .is_some()
+            {
+                return None;
+            }
+            !caps.skipped_picture_captions_reliable
+                && target_format == EncodeFormat::H264
+                && will_hw_encode
+                && matches!(video_stream.codec.as_str(), "mpeg2video" | "hevc")
+                && video_stream.closed_captions.is_none()
+        }
+        _ => false,
+    };
+
+    needed.then_some(video_stream.stream_index)
+}
+
+fn frame_metadata_read_intervals(in_point: Duration) -> String {
+    if in_point.is_zero() {
+        String::from("%+#60")
+    } else {
+        format!("%+#60,{:.3}%+#60", in_point.as_secs_f64())
+    }
+}
+
+fn is_analyze_frames_unsupported(stderr: &str) -> bool {
+    stderr.contains("Unrecognized option 'analyze_frames'")
+        || stderr.contains("Option analyze_frames not found")
+}
+
+/// Stock ffprobe n9.1 fills `closed_captions` and `refs` only with `-analyze_frames`, so sample
+/// a bounded prefix (plus `in_point` when nonzero).
+pub async fn probe_stream_frame_metadata(
+    probe_deps: &ProbeDeps<'_>,
+    source: &InputSource,
+    stream_index: u32,
+    in_point: Duration,
+) -> FrameMetadataProbeOutcome {
+    probe_stream_frame_metadata_with_timeout(
+        probe_deps,
+        source,
+        stream_index,
+        in_point,
+        FRAME_PROBE_TIMEOUT,
+    )
+    .await
+}
+
+async fn probe_stream_frame_metadata_with_timeout(
+    probe_deps: &ProbeDeps<'_>,
+    source: &InputSource,
+    stream_index: u32,
+    in_point: Duration,
+    timeout: Duration,
+) -> FrameMetadataProbeOutcome {
+    let Some(path) = source.input_path() else {
+        return FrameMetadataProbeOutcome::Failed;
+    };
+    let mut args: ArgVec = args![
+        "-hide_banner",
+        "-print_format",
+        "json",
+        "-select_streams",
+        stream_index.to_string(),
+        "-analyze_frames",
+        "-read_intervals",
+        frame_metadata_read_intervals(in_point),
+        "-show_entries",
+        "stream=closed_captions,refs",
+    ];
+    args.extend(source.args_for_input().iter().cloned());
+    args.extend(args!["-i", path]);
+
+    let output = tokio::time::timeout(
+        timeout,
+        process::command(probe_deps.ffprobe_path)
+            .args(args.iter().map(Cow::as_ref))
+            .output(),
+    )
+    .await;
+
+    let Ok(Ok(output)) = output else {
+        log::warn!("ffprobe frame-metadata probe timed out or failed on stream {stream_index}");
+        return FrameMetadataProbeOutcome::Failed;
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_analyze_frames_unsupported(&stderr) {
+            return FrameMetadataProbeOutcome::Unsupported;
+        }
+        log::warn!(
+            "error executing ffprobe frame-metadata probe: {}\n{stderr}",
+            output.status,
+        );
+        return FrameMetadataProbeOutcome::Failed;
+    }
+
+    match serde_json::from_slice::<FrameMetadataProbeOutput>(&output.stdout) {
+        Ok(probe) => match probe.streams.first() {
+            Some(s) => FrameMetadataProbeOutcome::Probed(StreamFrameMetadata {
+                closed_captions: s.closed_captions.map(|cc| cc != 0),
+                refs: s.refs,
+            }),
+            None => FrameMetadataProbeOutcome::Probed(StreamFrameMetadata::default()),
+        },
+        Err(err) => {
+            log::warn!("failed to parse ffprobe frame-metadata probe: {err}");
+            FrameMetadataProbeOutcome::Failed
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -719,6 +944,8 @@ mod tests {
             color_params: ProbeResultColorParams::default(),
             field_order: None,
             rotation: Some(0),
+            closed_captions: None,
+            refs: None,
         }
     }
 
@@ -814,5 +1041,381 @@ mod tests {
         stream.rotation = None;
         assert_eq!(stream.rotation_degrees(), 0);
         assert!(!stream.is_quarter_turn());
+    }
+
+    #[test]
+    fn needs_frame_metadata_probe_only_on_conservative_affected_paths() {
+        use crate::accel::qsv::Qsv;
+        use crate::accel::video_toolbox::VideoToolbox;
+        use crate::capabilities::qsv::QsvCapabilities;
+        use crate::capabilities::videotoolbox::VideoToolboxCapabilities;
+        use crate::ffmpeg_info::FfmpegCapabilities;
+        use crate::frame_size::FrameSize;
+        use crate::input::ProbedInput;
+        use crate::output_format::OutputFormat;
+        use crate::output_settings::{
+            AudioOutputSettings, AudioTranscodeSettings, CopyPolicy, ScalingMode, SubtitleMode,
+            VideoFilterOptions, VideoOutputSettings, VideoTranscodeSettings,
+        };
+        use crate::pipeline::{AudioFormat, Hz, Kbps, VideoFormat};
+
+        let mut conservative = FfmpegInfo::software_defaults();
+        conservative
+            .encoders
+            .insert(String::from("h264_videotoolbox"));
+        conservative
+            .encoders
+            .insert(String::from("hevc_videotoolbox"));
+        conservative.encoders.insert(String::from("h264_qsv"));
+        let pinned = conservative
+            .clone()
+            .with_capabilities(FfmpegCapabilities::all());
+
+        let vt = HardwareAccel::VideoToolbox(VideoToolbox::new(VideoToolboxCapabilities {
+            supported_decoders: std::collections::HashSet::from([(VideoFormat::H264, 8)]),
+            supported_interlaced_decoders: Default::default(),
+            supported_encoders: std::collections::HashSet::from([(VideoFormat::H264, 8)]),
+        }));
+
+        let mut qsv_decoders = std::collections::HashMap::new();
+        qsv_decoders.insert(VideoFormat::Mpeg2Video, vec![8]);
+        let mut qsv_encoders = std::collections::HashMap::new();
+        qsv_encoders.insert(VideoFormat::H264, vec![8]);
+        let qsv = HardwareAccel::Qsv(Qsv {
+            capabilities: QsvCapabilities {
+                supported_decoders: qsv_decoders,
+                supported_encoders: qsv_encoders,
+                upload_formats: Default::default(),
+                convert_pairs: Default::default(),
+                vpp_filters: Default::default(),
+                rotation_formats: Default::default(),
+                composite_pairs: Default::default(),
+                runtime_api: Some((2, 17)),
+            },
+        });
+
+        let make_input = |streams: Vec<ProbeResultVideoStream>, selected: Option<u32>| {
+            let mut all_streams: Vec<ProbeResultStream> = streams
+                .into_iter()
+                .map(|v| ProbeResultStream::Video(Box::new(v)))
+                .collect();
+            all_streams.push(ProbeResultStream::Audio(ProbeResultAudioStream {
+                stream_index: 99,
+                codec: String::from("aac"),
+                channels: 2,
+            }));
+            let probe_result = ProbeResult {
+                path: String::from("test.mkv"),
+                format_name: Some(String::from("matroska")),
+                duration: Some(Duration::from_secs(60)),
+                streams: all_streams,
+            };
+            let source = InputSource::Local(LocalInputSource {
+                path: String::from("test.mkv"),
+            });
+            InputSettings {
+                start: time::OffsetDateTime::UNIX_EPOCH,
+                playout_offset: Duration::ZERO,
+                audio_input: ProbedInput {
+                    input_source: source.clone(),
+                    in_point: Duration::ZERO,
+                    out_point: Duration::from_secs(60),
+                    probe_result: probe_result.clone(),
+                    stream_index: Some(99),
+                },
+                video_input: ProbedInput {
+                    input_source: source,
+                    in_point: Duration::ZERO,
+                    out_point: Duration::from_secs(60),
+                    probe_result,
+                    stream_index: selected,
+                },
+                subtitle_input: None,
+                graphics_inputs: Vec::new(),
+                channel_number: None,
+                video_copy_seek: None,
+                video_copy_blockers: Vec::new(),
+            }
+        };
+
+        let make_output = |accel: Option<HardwareAccel>, format: EncodeFormat| OutputSettings {
+            audio: AudioOutputSettings {
+                copy: None,
+                transcode: AudioTranscodeSettings {
+                    format: AudioFormat::Aac,
+                    bitrate: Some(Kbps(192)),
+                    buffer: Some(Kbps(384)),
+                    channels: Some(2),
+                    sample_rate: Some(Hz(48_000)),
+                    loudness: None,
+                },
+            },
+            video: VideoOutputSettings {
+                copy: None,
+                transcode: VideoTranscodeSettings {
+                    format,
+                    size: Some(FrameSize {
+                        width: 1920,
+                        height: 1080,
+                    }),
+                    scaling_mode: ScalingMode::ScaleAndPad,
+                    bit_depth: 8,
+                    bitrate: Some(Kbps(4_000)),
+                    buffer: Some(Kbps(8_000)),
+                    deinterlace: true,
+                    b_frames: false,
+                    filter_options: VideoFilterOptions::default(),
+                },
+            },
+            accel,
+            format: OutputFormat::Hls {
+                playlist: String::from("out.m3u8"),
+                segment_template: String::from("seg_%06d.ts"),
+                troubleshoot: false,
+            },
+            pts_offset: None,
+            realtime: false,
+            is_live: false,
+            frame_rate: None,
+            subtitle_mode: SubtitleMode::Burn,
+            fonts_folder: None,
+            subtitle_force_style: None,
+            reports_folder: None,
+            report_id: None,
+        };
+
+        let mut h264 = video_stream(Some(1920), Some(1080), Some("1:1"), Some("16:9"));
+        let mut mpeg2 = h264.clone();
+        mpeg2.codec = String::from("mpeg2video");
+        let mut hevc = h264.clone();
+        hevc.codec = String::from("hevc");
+
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![h264.clone()], Some(0)),
+                &make_output(Some(vt.clone()), EncodeFormat::H264)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &pinned,
+                &make_input(vec![h264.clone()], Some(0)),
+                &make_output(Some(vt.clone()), EncodeFormat::H264)
+            ),
+            None
+        );
+
+        // conservative QSV MPEG-2 is full software
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![mpeg2.clone()], Some(0)),
+                &make_output(Some(qsv.clone()), EncodeFormat::H264)
+            ),
+            None
+        );
+
+        let (partial_caps, _) = FfmpegCapabilities::from_names(["qsv_decode_reliable"]);
+        let partial_qsv = conservative.clone().with_capabilities(partial_caps);
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &partial_qsv,
+                &make_input(vec![mpeg2.clone()], Some(0)),
+                &make_output(Some(qsv.clone()), EncodeFormat::H264)
+            ),
+            Some(0)
+        );
+
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![hevc.clone()], Some(0)),
+                &make_output(Some(qsv.clone()), EncodeFormat::H264)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![hevc.clone()], Some(0)),
+                &make_output(Some(qsv.clone()), EncodeFormat::Hevc)
+            ),
+            None
+        );
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![h264.clone()], Some(0)),
+                &make_output(Some(qsv.clone()), EncodeFormat::H264)
+            ),
+            None
+        );
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![hevc.clone()], Some(0)),
+                &make_output(None, EncodeFormat::H264)
+            ),
+            None
+        );
+
+        let mut copy_out = make_output(Some(qsv.clone()), EncodeFormat::H264);
+        copy_out.video.copy = Some(CopyPolicy {
+            formats: vec![VideoFormat::Hevc],
+        });
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![hevc.clone()], Some(0)),
+                &copy_out
+            ),
+            None
+        );
+
+        let mut second_hevc = hevc.clone();
+        second_hevc.stream_index = 2;
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![h264.clone(), second_hevc], Some(2)),
+                &make_output(Some(qsv), EncodeFormat::H264)
+            ),
+            Some(2)
+        );
+
+        h264.closed_captions = Some(false);
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![h264.clone()], Some(0)),
+                &make_output(Some(vt.clone()), EncodeFormat::H264)
+            ),
+            cfg!(target_arch = "x86_64").then_some(0)
+        );
+
+        h264.refs = Some(4);
+        assert_eq!(
+            needs_frame_metadata_probe(
+                &conservative,
+                &make_input(vec![h264], Some(0)),
+                &make_output(Some(vt), EncodeFormat::H264)
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_stream_frame_metadata_distinguishes_outcomes_and_handles_in_point() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let source = InputSource::Local(LocalInputSource {
+            path: String::from("/tmp/video.mkv"),
+        });
+
+        let args_log = dir.path().join("args.log");
+        let positive = write_stub(
+            "ffprobe-pos",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"streams\":[{{\"closed_captions\":1,\"refs\":16}}]}}'\n",
+                args_log.display()
+            ),
+        );
+        let deps = ProbeDeps {
+            ffprobe_path: &positive,
+            ffmpeg_path: &positive,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata(&deps, &source, 2, Duration::from_millis(12_500)).await,
+            FrameMetadataProbeOutcome::Probed(StreamFrameMetadata {
+                closed_captions: Some(true),
+                refs: Some(16),
+            })
+        );
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("%+#60,12.500%+#60"), "{logged}");
+        assert!(logged.contains("-select_streams\n2\n"), "{logged}");
+
+        let negative = write_stub(
+            "ffprobe-neg",
+            "#!/bin/sh\necho '{\"streams\":[{\"closed_captions\":0,\"refs\":4}]}'\n",
+        );
+        let deps = ProbeDeps {
+            ffprobe_path: &negative,
+            ffmpeg_path: &negative,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata(&deps, &source, 0, Duration::ZERO).await,
+            FrameMetadataProbeOutcome::Probed(StreamFrameMetadata {
+                closed_captions: Some(false),
+                refs: Some(4),
+            })
+        );
+
+        let absent = write_stub("ffprobe-absent", "#!/bin/sh\necho '{\"streams\":[{}]}'\n");
+        let deps = ProbeDeps {
+            ffprobe_path: &absent,
+            ffmpeg_path: &absent,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata(&deps, &source, 0, Duration::ZERO).await,
+            FrameMetadataProbeOutcome::Probed(StreamFrameMetadata {
+                closed_captions: None,
+                refs: None,
+            })
+        );
+
+        let unsupported = write_stub(
+            "ffprobe-old",
+            "#!/bin/sh\necho \"Unrecognized option 'analyze_frames'.\" >&2\nexit 1\n",
+        );
+        let deps = ProbeDeps {
+            ffprobe_path: &unsupported,
+            ffmpeg_path: &unsupported,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata(&deps, &source, 0, Duration::ZERO).await,
+            FrameMetadataProbeOutcome::Unsupported
+        );
+
+        let media_err = write_stub(
+            "ffprobe-err",
+            "#!/bin/sh\necho 'Invalid data found when processing input' >&2\nexit 1\n",
+        );
+        let deps = ProbeDeps {
+            ffprobe_path: &media_err,
+            ffmpeg_path: &media_err,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata(&deps, &source, 0, Duration::ZERO).await,
+            FrameMetadataProbeOutcome::Failed
+        );
+
+        let slow = write_stub("ffprobe-slow", "#!/bin/sh\nsleep 2\n");
+        let deps = ProbeDeps {
+            ffprobe_path: &slow,
+            ffmpeg_path: &slow,
+        };
+        assert_eq!(
+            probe_stream_frame_metadata_with_timeout(
+                &deps,
+                &source,
+                0,
+                Duration::ZERO,
+                Duration::from_millis(50),
+            )
+            .await,
+            FrameMetadataProbeOutcome::Failed
+        );
     }
 }
