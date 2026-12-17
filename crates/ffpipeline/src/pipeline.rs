@@ -4501,8 +4501,12 @@ mod tests {
             FfmpegCapabilities, KnownEncoder, KnownHardwareAccel, KnownVideoFilter,
         };
 
+        // isolate the -shortest gate from the Windows D3D11 fixed-pool fallback
         let mut qsv_conservative =
-            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities {
+                qsv_fixed_pool_d3d11_reliable: true,
+                ..FfmpegCapabilities::conservative()
+            });
         qsv_conservative
             .hwaccels
             .insert(KnownHardwareAccel::Qsv.to_string());
@@ -4576,6 +4580,24 @@ mod tests {
         assert_eq!(arg_value(&args, "-vcodec"), Some("h264_qsv"));
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
         assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
+
+        let fully_conservative = qsv_conservative
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let mut input = multichannel_ac3_input("main.mkv");
+        input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
+        let mut output = stereo_output();
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&fully_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(
+            arg_value(&pipeline.args(), "-vcodec"),
+            Some(if cfg!(target_os = "windows") {
+                "libx264"
+            } else {
+                "h264_qsv"
+            })
+        );
 
         let mut dyn_qsv = qsv_with_runtime((2, 9));
         if let HardwareAccel::Qsv(ref mut q) = dyn_qsv {
