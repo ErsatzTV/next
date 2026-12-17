@@ -1420,28 +1420,16 @@ vpp_qsv AVOptions:
     }
 
     #[cfg(unix)]
-    fn write_fake_ffmpeg(dir: &Path, script: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = dir.join("ffmpeg");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+    fn stub_ffmpeg(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stubs")
+            .join(name)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn load_fails_when_inventory_probe_exits_nonzero() {
-        let dir = tempfile::tempdir().unwrap();
-        let ffmpeg = write_fake_ffmpeg(
-            dir.path(),
-            "#!/bin/sh\n\
-             case \"$1 $2\" in\n\
-               '-version '*) echo 'ffmpeg version n9.1 Copyright'; exit 0 ;;\n\
-               '-hide_banner -encoders') exit 1 ;;\n\
-             esac\n\
-             exit 0\n",
-        );
+        let ffmpeg = stub_ffmpeg("ffmpeg-encoders-fail.sh");
 
         let err = FfmpegInfo::load(&ffmpeg, &[], &[], None)
             .await
@@ -1455,13 +1443,7 @@ vpp_qsv AVOptions:
     #[cfg(unix)]
     #[tokio::test]
     async fn load_uses_conservative_profile_when_version_banner_is_malformed() {
-        let dir = tempfile::tempdir().unwrap();
-        let ffmpeg = write_fake_ffmpeg(
-            dir.path(),
-            "#!/bin/sh\n\
-             [ \"$1\" = -version ] && echo 'custom build without standard banner'\n\
-             exit 0\n",
-        );
+        let ffmpeg = stub_ffmpeg("ffmpeg-malformed-version.sh");
 
         let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
             .await
@@ -1474,23 +1456,7 @@ vpp_qsv AVOptions:
     #[cfg(unix)]
     #[tokio::test]
     async fn load_uses_etv_capabilities_report_for_unpinned_release_and_dev_builds() {
-        let dir = tempfile::tempdir().unwrap();
-        let all_json = serde_json::json!({
-            "schema_version": 1,
-            "capabilities": FfmpegCapabilities::ALL_NAMES,
-        })
-        .to_string();
-        let ffmpeg = write_fake_ffmpeg(
-            dir.path(),
-            &format!(
-                "#!/bin/sh\n\
-                 case \"$1 $2\" in\n\
-                   '-version '*) echo 'ffmpeg version n9.1-etv.dev.deadbeef Copyright' ;;\n\
-                   '-hide_banner -etv_capabilities') echo '{all_json}' ;;\n\
-                 esac\n\
-                 exit 0\n"
-            ),
-        );
+        let ffmpeg = stub_ffmpeg("ffmpeg-dev-capabilities.sh");
 
         let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
             .await
@@ -1504,16 +1470,7 @@ vpp_qsv AVOptions:
     #[cfg(unix)]
     #[tokio::test]
     async fn load_falls_back_to_9_1_2_bridge_when_etv_capabilities_flag_is_unsupported() {
-        let dir = tempfile::tempdir().unwrap();
-        let ffmpeg = write_fake_ffmpeg(
-            dir.path(),
-            "#!/bin/sh\n\
-             case \"$1 $2\" in\n\
-               '-version '*) echo 'ffmpeg version n9.1-etv.2 Copyright'; exit 0 ;;\n\
-               '-hide_banner -etv_capabilities') exit 1 ;;\n\
-             esac\n\
-             exit 0\n",
-        );
+        let ffmpeg = stub_ffmpeg("ffmpeg-9-1-2-bridge.sh");
 
         let info = FfmpegInfo::load(&ffmpeg, &[], &[], None)
             .await
