@@ -307,6 +307,9 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
         Cow::Owned(load_ffmpeg_info(&test_env.ffmpeg, &all_disabled, accel).await)
     };
 
+    let has_loudnorm = output.audio.transcode.loudness.is_some();
+    let distinct_audio_input = input_has_distinct_audio(&input);
+
     let mut pipeline = generate_pipeline(&ffmpeg_info, input, output).unwrap();
     assert_eq!(
         pipeline.copy_decisions(),
@@ -331,12 +334,15 @@ pub async fn run_test_case(test_env: &TestEnv, mut test_case: TestCase) -> Vec<S
 
     if let Some(accel) = &accel {
         assert_accel_usage(
+            &ffmpeg_info,
             accel,
             &source_video,
             source_is_hdr,
             (!video_copied).then_some(video_format),
             bit_depth,
-            video_size,
+            audio_copied,
+            has_loudnorm,
+            distinct_audio_input,
             &args,
         );
     }
@@ -611,6 +617,7 @@ pub async fn run_canvas_test(
         })
         .expect("no video stream in main");
     let input = build_input(&main, probe, Duration::from_secs(1), Some(graphics));
+    let distinct_audio_input = input_has_distinct_audio(&input);
     let output = build_output(
         dir.path(),
         TestOutputParams {
@@ -649,12 +656,15 @@ pub async fn run_canvas_test(
 
     if let Some(accel) = &accel {
         assert_accel_usage(
+            &test_env.ffmpeg_info,
             accel,
             &source_video,
             false,
             Some(EncodeFormat::H264),
             8,
-            Some(size),
+            false,
+            false,
+            distinct_audio_input,
             &args,
         );
     }
@@ -1950,6 +1960,7 @@ fn main_branch_has_hwupload(filter_graph: &str, accel: Option<&HardwareAccel>) -
 fn expects_sdr_hw_overlay(ffmpeg_info: &FfmpegInfo, accel: &HardwareAccel) -> bool {
     use ffpipeline::ffmpeg_info::KnownVideoFilter;
 
+    let caps = ffmpeg_info.capabilities();
     match accel {
         HardwareAccel::Vaapi(vaapi) => {
             ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayVaapi)
@@ -1957,8 +1968,13 @@ fn expects_sdr_hw_overlay(ffmpeg_info: &FfmpegInfo, accel: &HardwareAccel) -> bo
                 && vaapi.capabilities.vpp_supports_format(&PixelFormat::Bgra)
         }
         HardwareAccel::Qsv(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayQsv),
-        HardwareAccel::Cuda(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda),
-        HardwareAccel::Amf(_) => ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf),
+        HardwareAccel::Cuda(_) => {
+            caps.hw_overlay_honors_visible_size
+                && ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda)
+        }
+        HardwareAccel::Amf(_) => {
+            caps.amf_vpp_reliable && ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf)
+        }
         HardwareAccel::VideoToolbox(_) => {
             ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayVideoToolbox)
         }
@@ -2030,6 +2046,8 @@ pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<Hard
                 let input =
                     build_input(&source, probe.clone(), test_case.params.duration, watermark);
                 let output = build_output(dir.path(), test_case.params);
+                let has_loudnorm = output.audio.transcode.loudness.is_some();
+                let distinct_audio_input = input_has_distinct_audio(&input);
                 let mut pipeline = generate_pipeline(&test_env.ffmpeg_info, input, output).unwrap();
                 pipeline.optimize().unwrap();
                 let fg = pipeline_filter_graph(&pipeline);
@@ -2128,8 +2146,16 @@ pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<Hard
                 let Some(accel) = accel.as_ref() else {
                     continue;
                 };
-                let expect_hw_overlay =
-                    with_watermark && expects_sdr_hw_overlay(&test_env.ffmpeg_info, accel);
+                let software_fallback = expected_software_fallback(
+                    &test_env.ffmpeg_info,
+                    accel,
+                    false,
+                    has_loudnorm,
+                    distinct_audio_input,
+                );
+                let expect_hw_overlay = with_watermark
+                    && !software_fallback
+                    && expects_sdr_hw_overlay(&test_env.ffmpeg_info, accel);
                 if expect_hw_overlay {
                     assert!(
                         hw_overlay,
@@ -2143,9 +2169,8 @@ pub async fn run_watermark_sdr_main_range(test_env: &TestEnv, accel: Option<Hard
                     }
                 }
                 if codec == "h264"
-                    && accel
-                        .make_decoder(&test_env.ffmpeg_info, &source_video)
-                        .is_some()
+                    && !software_fallback
+                    && expected_hw_decode(&test_env.ffmpeg_info, accel, &source_video)
                 {
                     assert!(
                         !main_upload,
@@ -2619,16 +2644,149 @@ pub async fn assert_av_aligned(ffprobe: &Path, path: &Path) {
     );
 }
 
+/// Production replaces missing audio with lavfi silence, a distinct input.
+fn input_has_distinct_audio(input: &InputSettings) -> bool {
+    input.audio_input.probe_result.path != input.video_input.probe_result.path
+        || !input
+            .audio_input
+            .probe_result
+            .streams
+            .iter()
+            .any(|s| matches!(s, ProbeResultStream::Audio(_)))
+}
+
+fn expected_hw_decode(
+    ffmpeg_info: &FfmpegInfo,
+    accel: &HardwareAccel,
+    source: &ProbeResultVideoStream,
+) -> bool {
+    let caps = ffmpeg_info.capabilities();
+    let pixel_format = PixelFormat::parse(&source.pix_fmt);
+    match accel {
+        HardwareAccel::Amf(amf) => {
+            if !caps.amf_decode_reliable {
+                return false;
+            }
+            let amf_decoder = match source.codec.as_str() {
+                "av1" => Some("av1_amf"),
+                "h264" => Some("h264_amf"),
+                "hevc" => Some("hevc_amf"),
+                "vp9" => Some("vp9_amf"),
+                _ => None,
+            };
+            if !amf_decoder.is_some_and(|d| ffmpeg_info.has_decoder(d)) {
+                return false;
+            }
+            let can_decode_pq_tonemap = source.color_params.is_pq()
+                && amf.capabilities.can_tonemap()
+                && source
+                    .codec
+                    .parse::<VideoFormat>()
+                    .is_ok_and(|f| amf.capabilities.can_decode(&f, &pixel_format));
+            accel.can_decode(&source.codec, &source.profile, &pixel_format) || can_decode_pq_tonemap
+        }
+        HardwareAccel::Rkmpp(_) => {
+            (caps.rkmpp_nv15_swscale_safe || pixel_format.bit_depth() != 10)
+                && accel.can_decode(&source.codec, &source.profile, &pixel_format)
+        }
+        HardwareAccel::VideoToolbox(_) => {
+            // VT encoders need limited range, converted by a software filter before upload; HDR
+            // is tonemapped to limited range anyway
+            let is_hdr = source.dv_profile == Some(5) || source.color_params.is_hdr();
+            if !is_hdr && source.color_params.color_range.as_deref() == Some("pc") {
+                return false;
+            }
+            accel.can_decode_stream(source)
+        }
+        HardwareAccel::Cuda(_)
+        | HardwareAccel::Qsv(_)
+        | HardwareAccel::Vaapi(_)
+        | HardwareAccel::Vulkan(_) => {
+            accel.can_decode(&source.codec, &source.profile, &pixel_format)
+        }
+    }
+}
+
+fn expected_software_fallback(
+    ffmpeg_info: &FfmpegInfo,
+    accel: &HardwareAccel,
+    audio_copied: bool,
+    has_loudnorm: bool,
+    distinct_audio_input: bool,
+) -> bool {
+    let HardwareAccel::Qsv(qsv) = accel else {
+        return false;
+    };
+    !ffmpeg_info
+        .capabilities()
+        .shortest_schedules_separate_inputs
+        && !audio_copied
+        && qsv.capabilities.requires_fixed_pool()
+        && (has_loudnorm || distinct_audio_input)
+}
+
+fn expected_encoder(
+    ffmpeg_info: &FfmpegInfo,
+    accel: &HardwareAccel,
+    source_is_hdr: bool,
+    format: EncodeFormat,
+    bit_depth: u8,
+    expect_software_fallback: bool,
+) -> &'static str {
+    let software = match format {
+        EncodeFormat::Mpeg2Video => "mpeg2video",
+        EncodeFormat::H264 => "libx264",
+        EncodeFormat::Hevc => "libx265",
+    };
+    if expect_software_fallback || !accel.can_encode(&format, bit_depth) {
+        return software;
+    }
+
+    let hw_codec = match (accel, format) {
+        (HardwareAccel::Amf(_), EncodeFormat::H264) => Some("h264_amf"),
+        (HardwareAccel::Amf(_), EncodeFormat::Hevc)
+            if !ffmpeg_info.capabilities().amf_hevc_metadata_reliable && source_is_hdr =>
+        {
+            None
+        }
+        (HardwareAccel::Amf(_), EncodeFormat::Hevc) => Some("hevc_amf"),
+        (HardwareAccel::Cuda(_), EncodeFormat::H264) => Some("h264_nvenc"),
+        (HardwareAccel::Cuda(_), EncodeFormat::Hevc) => Some("hevc_nvenc"),
+        (HardwareAccel::Qsv(_), EncodeFormat::H264) => Some("h264_qsv"),
+        (HardwareAccel::Qsv(_), EncodeFormat::Hevc) => Some("hevc_qsv"),
+        (HardwareAccel::Qsv(_), EncodeFormat::Mpeg2Video) => Some("mpeg2_qsv"),
+        (HardwareAccel::Rkmpp(_), EncodeFormat::H264) if bit_depth == 8 => Some("h264_rkmpp"),
+        (HardwareAccel::Rkmpp(_), EncodeFormat::Hevc) if bit_depth == 8 => Some("hevc_rkmpp"),
+        (HardwareAccel::Vaapi(_), EncodeFormat::H264) => Some("h264_vaapi"),
+        (HardwareAccel::Vaapi(_), EncodeFormat::Hevc) => Some("hevc_vaapi"),
+        (HardwareAccel::Vaapi(_), EncodeFormat::Mpeg2Video) => Some("mpeg2_vaapi"),
+        (HardwareAccel::VideoToolbox(_), EncodeFormat::H264) => Some("h264_videotoolbox"),
+        (HardwareAccel::VideoToolbox(_), EncodeFormat::Hevc) => Some("hevc_videotoolbox"),
+        (HardwareAccel::Vulkan(_), EncodeFormat::H264) => Some("h264_vulkan"),
+        (HardwareAccel::Vulkan(_), EncodeFormat::Hevc) => Some("hevc_vulkan"),
+        _ => None,
+    };
+
+    hw_codec
+        .filter(|codec| ffmpeg_info.has_encoder(codec))
+        .unwrap_or(software)
+}
+
 /// The output assertions cannot tell hardware output from a software fallback, so the
-/// pipeline must agree with what the accel's capability probe says it can do (PR #192).
+/// pipeline must agree with what the accel's raw capability probe and FFmpeg profile allow
+/// (independently of production `make_decoder` / `codec_for_format` selection).
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn assert_accel_usage(
+    ffmpeg_info: &FfmpegInfo,
     accel: &HardwareAccel,
     source: &ProbeResultVideoStream,
     source_is_hdr: bool,
     video_format: Option<EncodeFormat>,
     bit_depth: u8,
-    video_size: Option<FrameSize>,
+    audio_copied: bool,
+    has_loudnorm: bool,
+    distinct_audio_input: bool,
     args: &[impl AsRef<str>],
 ) {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
@@ -2648,17 +2806,25 @@ pub fn assert_accel_usage(
             "rotated source must be rotated by the pipeline"
         );
     }
-    if accel.can_decode_stream(source) {
+    let expect_software_fallback = expected_software_fallback(
+        ffmpeg_info,
+        accel,
+        audio_copied,
+        has_loudnorm,
+        distinct_audio_input,
+    );
+    let expect_hw_decode =
+        !expect_software_fallback && expected_hw_decode(ffmpeg_info, accel, source);
+    if expect_hw_decode {
         assert!(
             hw_decode,
             "{accel} reports it can decode {} {} but the pipeline used software decode",
             source.codec, source.pix_fmt
         );
-    } else if !source_is_hdr {
-        // HDR sources may take an accel-specific decode path (e.g. AMF decode-for-tonemap)
+    } else {
         assert!(
             !hw_decode,
-            "{accel} reports it cannot decode {} {} but the pipeline used hardware decode",
+            "{accel} should use software decode for {} {} on this FFmpeg build",
             source.codec, source.pix_fmt
         );
     }
@@ -2668,30 +2834,80 @@ pub fn assert_accel_usage(
         .rposition(|a| *a == "-vcodec")
         .map(|i| args[i + 1])
         .expect("no -vcodec in pipeline args");
-    if accel.can_encode(&format, bit_depth) {
-        let expected = accel
-            .codec_for_format(&format, bit_depth, video_size)
-            .map(|c| c.codec_name())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{accel} reports it can encode {bit_depth}-bit {format} but has no codec for it"
-                )
-            });
-        assert_eq!(
-            actual, expected,
-            "{accel} reports it can encode {bit_depth}-bit {format} but the pipeline used {actual}"
-        );
-    } else {
-        let expected = match format {
-            EncodeFormat::Mpeg2Video => "mpeg2video",
-            EncodeFormat::H264 => "libx264",
-            EncodeFormat::Hevc => "libx265",
-        };
+    let expected = expected_encoder(
+        ffmpeg_info,
+        accel,
+        source_is_hdr,
+        format,
+        bit_depth,
+        expect_software_fallback,
+    );
+    assert_eq!(
+        actual, expected,
+        "{accel} expected {expected} for {bit_depth}-bit {format} but the pipeline used {actual}"
+    );
 
-        assert_eq!(
-            actual, expected,
-            "{accel} reports it cannot encode {bit_depth}-bit {format} but the pipeline used {actual}"
-        );
+    let filter_graph = args
+        .windows(2)
+        .filter(|w| w[0] == "-filter_complex")
+        .map(|w| w[1])
+        .collect::<Vec<_>>()
+        .join(";");
+    let caps = ffmpeg_info.capabilities();
+    if expect_software_fallback {
+        for hw_filter in [
+            "vpp_qsv",
+            "overlay_qsv",
+            "vpp_amf",
+            "pad_amf",
+            "overlay_amf",
+            "scale_cuda",
+            "overlay_cuda",
+            "scale_vaapi",
+            "overlay_vaapi",
+            "scale_vt",
+            "scale_vulkan",
+            "bwdif_vulkan",
+        ] {
+            assert!(
+                !filter_graph.contains(hw_filter),
+                "software fallback pipeline unexpectedly used hardware filter {hw_filter}: {filter_graph}"
+            );
+        }
+    } else {
+        match accel {
+            HardwareAccel::Amf(_) if !caps.amf_vpp_reliable => {
+                for f in ["vpp_amf", "pad_amf", "overlay_amf"] {
+                    assert!(
+                        !filter_graph.contains(f),
+                        "conservative AMF pipeline should not use {f}: {filter_graph}"
+                    );
+                }
+            }
+            HardwareAccel::Cuda(_) if !caps.hw_overlay_honors_visible_size => {
+                assert!(
+                    !filter_graph.contains("overlay_cuda"),
+                    "conservative CUDA pipeline should not use overlay_cuda: {filter_graph}"
+                );
+            }
+            HardwareAccel::Vulkan(vulkan) if hw_decode => {
+                if !caps.vulkan_temporal_filter_lock_safe
+                    && vulkan.capabilities.decode_dpb_coincide()
+                {
+                    assert!(
+                        !filter_graph.contains("bwdif_vulkan"),
+                        "conservative COINCIDE Vulkan pipeline should not use bwdif_vulkan: {filter_graph}"
+                    );
+                }
+                if !caps.scale_vulkan_honors_frame_size {
+                    assert!(
+                        !filter_graph.contains("scale_vulkan"),
+                        "conservative Vulkan pipeline should not use scale_vulkan on decoder frames: {filter_graph}"
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 }
 

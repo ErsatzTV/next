@@ -46,7 +46,9 @@ impl HwAccel for Vulkan {
             .into(),
             VideoFilter::Scale(ScaleFilter { size, .. })
                 if ffmpeg_info.has_video_filter(&KnownVideoFilter::ScaleVulkan)
-                    && current_state.pixel_format.bit_depth() == 8 =>
+                    && current_state.pixel_format.bit_depth() == 8
+                    && (ffmpeg_info.capabilities().scale_vulkan_honors_frame_size
+                        || !current_state.decoder_frames) =>
             {
                 ScaleVulkan { size: *size }.into()
             }
@@ -78,7 +80,10 @@ impl HwAccel for Vulkan {
                 .into()
             }
             VideoFilter::Deinterlace(DeinterlaceFilter { .. })
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::BwdifVulkan) =>
+                if ffmpeg_info.has_video_filter(&KnownVideoFilter::BwdifVulkan)
+                    && (ffmpeg_info.capabilities().vulkan_temporal_filter_lock_safe
+                        || !self.capabilities.decode_dpb_coincide()
+                        || !current_state.decoder_frames) =>
             {
                 BwdifVulkan {
                     options: filter_options.bwdif_vulkan.clone(),
@@ -140,9 +145,11 @@ impl HwAccel for Vulkan {
 
     fn codec_for_format(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         _bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         match format {
             EncodeFormat::H264 => Some(VideoCodec {
@@ -464,6 +471,7 @@ mod tests {
                 supported_decoders: HashMap::new(),
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             },
         }
     }
@@ -630,5 +638,88 @@ mod tests {
             ..Default::default()
         };
         assert!(tonemap.fuse(&tonemap).is_none());
+    }
+
+    #[test]
+    fn conservative_build_gates_bwdif_vulkan_on_coincide_decoder_frames_and_scale_vulkan() {
+        let mut coincide_vk = vulkan();
+        coincide_vk.capabilities.decode_dpb_coincide = true;
+        let dedicated_vk = vulkan();
+
+        let conservative = FfmpegInfo {
+            video_filters: HashSet::from([
+                KnownVideoFilter::BwdifVulkan.to_string(),
+                KnownVideoFilter::ScaleVulkan.to_string(),
+            ]),
+            ..Default::default()
+        };
+        let pinned = FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+            ..conservative.clone()
+        };
+
+        let mut decoder_state = FrameState {
+            size: FrameSize {
+                width: 1920,
+                height: 1080,
+            },
+            is_anamorphic: false,
+            is_interlaced: true,
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            surface: FrameSurface::Vulkan,
+            pixel_format: PixelFormat::Nv12,
+            color: FrameColor::default(),
+            hdr_format: crate::pipeline::HdrFormat::None,
+            rotation: None,
+            decoder_frames: true,
+            sar_written: false,
+        };
+        let deint = VideoFilter::Deinterlace(DeinterlaceFilter {
+            input_is_interlaced: true,
+            filter: crate::video_filter::SoftwareDeinterlaceFilter::Yadif(Default::default()),
+            options: crate::video_filter::SoftwareDeinterlaceOptions::default(),
+        });
+        let scale = VideoFilter::Scale(ScaleFilter {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            scaling_mode: crate::output_settings::ScalingMode::ScaleAndPad,
+            flags: None,
+            input_is_anamorphic: false,
+        });
+        let opts = VideoFilterOptions::default();
+
+        assert!(matches!(
+            coincide_vk.best_filter(&deint, &conservative, &decoder_state, &opts),
+            VideoFilter::Deinterlace(_)
+        ));
+        assert!(matches!(
+            coincide_vk.best_filter(&deint, &pinned, &decoder_state, &opts),
+            VideoFilter::BwdifVulkan(_)
+        ));
+        assert!(matches!(
+            dedicated_vk.best_filter(&deint, &conservative, &decoder_state, &opts),
+            VideoFilter::BwdifVulkan(_)
+        ));
+        assert!(matches!(
+            dedicated_vk.best_filter(&scale, &conservative, &decoder_state, &opts),
+            VideoFilter::Scale(_)
+        ));
+        assert!(matches!(
+            dedicated_vk.best_filter(&scale, &pinned, &decoder_state, &opts),
+            VideoFilter::ScaleVulkan(_)
+        ));
+
+        decoder_state.decoder_frames = false;
+        assert!(matches!(
+            coincide_vk.best_filter(&deint, &conservative, &decoder_state, &opts),
+            VideoFilter::BwdifVulkan(_)
+        ));
+        assert!(matches!(
+            dedicated_vk.best_filter(&scale, &conservative, &decoder_state, &opts),
+            VideoFilter::ScaleVulkan(_)
+        ));
     }
 }

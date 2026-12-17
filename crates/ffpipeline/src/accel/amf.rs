@@ -74,13 +74,15 @@ impl HwAccel for Amf {
         match video_filter {
             VideoFilter::Scale(ScaleFilter {
                 size: Some(size), ..
-            }) if ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf)
+            }) if ffmpeg_info.capabilities().amf_vpp_reliable
+                && ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf)
                 && !current_state.pixel_format.has_alpha() =>
             {
                 VppAmf::scale(*size).into()
             }
             VideoFilter::Pad(PadFilter { size, .. })
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadAmf)
+                if ffmpeg_info.capabilities().amf_vpp_reliable
+                    && ffmpeg_info.has_video_filter(&KnownVideoFilter::PadAmf)
                     && !current_state.pixel_format.has_alpha()
                     && matches!(
                         current_state.pixel_format,
@@ -96,7 +98,8 @@ impl HwAccel for Amf {
             VideoFilter::ToneMap(ToneMapFilter {
                 output_format: format,
                 ..
-            }) if ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf)
+            }) if ffmpeg_info.capabilities().amf_vpp_reliable
+                && ffmpeg_info.has_video_filter(&KnownVideoFilter::VppAmf)
                 && self.capabilities.can_tonemap()
                 && current_state.surface == FrameSurface::Amf
                 && matches!(current_state.hdr_format, HdrFormat::Hdr10 | HdrFormat::Pq)
@@ -117,7 +120,8 @@ impl HwAccel for Amf {
     ) -> OverlayFilter {
         match overlay_filter.kind {
             OverlayKind::Software(_)
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf)
+                if ffmpeg_info.capabilities().amf_vpp_reliable
+                    && ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayAmf)
                     && self.capabilities.vpp_supports_format(&PixelFormat::Bgra)
                     && (current_state.pixel_format.bit_depth() == 8
                         || self.capabilities.vpp_supports_format(&PixelFormat::P010)
@@ -150,9 +154,11 @@ impl HwAccel for Amf {
 
     fn codec_for_format(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         if !self.can_encode(format, bit_depth) {
             return None;
@@ -199,7 +205,7 @@ impl HwAccel for Amf {
         pixel_format: &PixelFormat,
         state: &FrameState,
     ) -> Option<VideoFilter> {
-        if pixel_format.has_alpha() {
+        if !ffmpeg_info.capabilities().amf_vpp_reliable || pixel_format.has_alpha() {
             None
         } else {
             Some(VppAmf::format(*pixel_format, state, ffmpeg_info).into())
@@ -231,6 +237,11 @@ impl HwAccel for Amf {
         ffmpeg_info: &FfmpegInfo,
         video_stream: &ProbeResultVideoStream,
     ) -> Option<HwDecoder> {
+        if !ffmpeg_info.capabilities().amf_decode_reliable {
+            log::debug!("falling back from AMF decode to software on conservative FFmpeg build");
+            return None;
+        }
+
         if !amf_decoder(&video_stream.codec).is_some_and(|d| ffmpeg_info.has_decoder(d)) {
             return None;
         }
@@ -286,11 +297,12 @@ impl HwAccel for Amf {
 
     fn can_convert_pixel_format(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         from: &PixelFormat,
         to: &PixelFormat,
     ) -> bool {
-        self.capabilities.vpp_accepts_input(from)
+        ffmpeg_info.capabilities().amf_vpp_reliable
+            && self.capabilities.vpp_accepts_input(from)
             && !to.has_alpha()
             && self.capabilities.vpp_supports_format(to)
     }
@@ -519,6 +531,7 @@ mod tests {
 
     fn make_ffmpeg_info() -> FfmpegInfo {
         FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
             decoders: ["h264_amf", "hevc_amf", "vp9_amf", "av1_amf"]
                 .map(String::from)
                 .into(),
@@ -767,18 +780,79 @@ mod tests {
         let amf = make_amf();
         assert!(amf.can_encode(&EncodeFormat::Hevc, 8));
         assert!(!amf.can_encode(&EncodeFormat::Hevc, 10));
+        let info = make_ffmpeg_info();
         assert_eq!(
-            amf.codec_for_format(&EncodeFormat::Hevc, 8, None)
+            amf.codec_for_format(&info, &EncodeFormat::Hevc, 8, None, None)
                 .map(|c| c.codec_name),
             Some("hevc_amf")
         );
         assert!(
-            amf.codec_for_format(&EncodeFormat::Hevc, 10, None)
+            amf.codec_for_format(&info, &EncodeFormat::Hevc, 10, None, None)
                 .is_none()
         );
         assert!(
-            amf.codec_for_format(&EncodeFormat::Mpeg2Video, 8, None)
+            amf.codec_for_format(&info, &EncodeFormat::Mpeg2Video, 8, None, None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn conservative_build_disables_amf_decode_and_vpp_but_keeps_encode() {
+        let amf = make_amf_with_vpp(&[AMF_SURFACE_NV12, AMF_SURFACE_P010, AMF_SURFACE_BGRA]);
+        let mut conservative = make_ffmpeg_info();
+        conservative.capabilities = crate::ffmpeg_info::FfmpegCapabilities::conservative();
+        conservative
+            .video_filters
+            .insert(KnownVideoFilter::PadAmf.to_string());
+        conservative
+            .video_filters
+            .insert(KnownVideoFilter::OverlayAmf.to_string());
+
+        assert!(
+            amf.make_decoder(&conservative, &video_stream("h264", "yuv420p"))
+                .is_none()
+        );
+        assert!(
+            amf.format_filter(&conservative, &PixelFormat::Nv12, &hdr_amf_state())
+                .is_none()
+        );
+        assert!(!amf.can_convert_pixel_format(
+            &conservative,
+            &PixelFormat::Nv12,
+            &PixelFormat::Nv12
+        ));
+
+        let scale = VideoFilter::Scale(ScaleFilter {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            flags: None,
+            input_is_anamorphic: false,
+        });
+        assert!(matches!(
+            amf.best_filter(
+                &scale,
+                &conservative,
+                &hdr_amf_state(),
+                &VideoFilterOptions::default()
+            ),
+            VideoFilter::Scale(_)
+        ));
+        assert!(matches!(
+            amf.best_filter(
+                &tonemap_filter(PixelFormat::Nv12),
+                &conservative,
+                &hdr_amf_state(),
+                &VideoFilterOptions::default()
+            ),
+            VideoFilter::ToneMap(_)
+        ));
+        assert_eq!(
+            amf.codec_for_format(&conservative, &EncodeFormat::H264, 8, None, None)
+                .map(|c| c.codec_name),
+            Some("h264_amf")
         );
     }
 
@@ -939,7 +1013,7 @@ mod tests {
     #[test]
     fn format_conversion_follows_converter_formats() {
         let amf = make_amf();
-        let ffmpeg_info = FfmpegInfo::default();
+        let ffmpeg_info = make_ffmpeg_info();
         assert!(amf.can_convert_pixel_format(&ffmpeg_info, &PixelFormat::Nv12, &PixelFormat::Nv12));
         assert!(amf.can_convert_pixel_format(
             &ffmpeg_info,
@@ -1370,6 +1444,80 @@ mod tests {
                 matches!(result, VideoFilter::Scale(_)),
                 "expected software Scale for {pf:?}, got {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn decode_and_vpp_capabilities_gate_stages_independently() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+        use crate::overlay_filter::{OverlaySource, SoftwareOverlay};
+
+        let amf = make_amf_with_vpp(&[AMF_SURFACE_NV12, AMF_SURFACE_BGRA]);
+        let mut base_info = make_ffmpeg_info();
+        base_info
+            .video_filters
+            .insert(KnownVideoFilter::OverlayAmf.to_string());
+        let stream = video_stream("h264", "yuv420p");
+        let scale = VideoFilter::Scale(ScaleFilter {
+            size: Some(FrameSize {
+                width: 1280,
+                height: 720,
+            }),
+            scaling_mode: ScalingMode::ScaleAndPad,
+            input_is_anamorphic: false,
+            flags: None,
+        });
+        let sw_overlay = OverlayFilter {
+            kind: OverlayKind::Software(SoftwareOverlay::default()),
+            secondary: Vec::new(),
+            secondary_initial_state: sdr_amf_state(),
+            secondary_source: OverlaySource::Subtitle,
+            location: None,
+        };
+
+        for decode in [false, true] {
+            for vpp in [false, true] {
+                let info = base_info.clone().with_capabilities(FfmpegCapabilities {
+                    amf_decode_reliable: decode,
+                    amf_vpp_reliable: vpp,
+                    ..FfmpegCapabilities::all()
+                });
+                assert_eq!(amf.make_decoder(&info, &stream).is_some(), decode);
+                assert_eq!(
+                    matches!(
+                        amf.best_filter(
+                            &scale,
+                            &info,
+                            &sdr_amf_state(),
+                            &VideoFilterOptions::default(),
+                        ),
+                        VideoFilter::VppAmf(_)
+                    ),
+                    vpp
+                );
+                assert_eq!(
+                    matches!(
+                        amf.best_overlay(
+                            &sw_overlay,
+                            &info,
+                            &sdr_amf_state(),
+                            &VideoFilterOptions::default(),
+                        )
+                        .kind,
+                        OverlayKind::Amf(_)
+                    ),
+                    vpp
+                );
+                assert_eq!(
+                    amf.format_filter(&info, &PixelFormat::Nv12, &sdr_amf_state())
+                        .is_some(),
+                    vpp
+                );
+                assert_eq!(
+                    amf.can_convert_pixel_format(&info, &PixelFormat::Nv12, &PixelFormat::Nv12),
+                    vpp
+                );
+            }
         }
     }
 }

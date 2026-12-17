@@ -50,14 +50,23 @@ impl HwAccel for Rkmpp {
 
     fn codec_for_format(
         &self,
+        ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
+        // Without 0043, async MPP encoding misplaces forced keyframes; low_delay keeps them exact.
+        let options = if ffmpeg_info.capabilities().rkmpp_forced_idr_exact {
+            Vec::new()
+        } else {
+            args!["-flags", "low_delay"]
+        };
+
         match (format, bit_depth) {
             (EncodeFormat::H264, 8) if self.can_encode(format, 8) => Some(VideoCodec {
                 codec_name: "h264_rkmpp",
-                options: Vec::new(),
+                options,
                 preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
                 preferred_pixel_format_10bit: None,
                 preferred_surface: FrameSurface::Rkmpp,
@@ -65,7 +74,7 @@ impl HwAccel for Rkmpp {
             }),
             (EncodeFormat::Hevc, 8) if self.can_encode(format, 8) => Some(VideoCodec {
                 codec_name: "hevc_rkmpp",
-                options: Vec::new(),
+                options,
                 preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
                 preferred_pixel_format_10bit: None,
                 preferred_surface: FrameSurface::Rkmpp,
@@ -77,16 +86,18 @@ impl HwAccel for Rkmpp {
 
     fn format_filter(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         pixel_format: &PixelFormat,
         _state: &FrameState,
     ) -> Option<VideoFilter> {
-        Some(
-            FormatRkrga {
-                format: *pixel_format,
-            }
-            .into(),
-        )
+        ffmpeg_info
+            .has_video_filter(&KnownVideoFilter::ScaleRkrga)
+            .then(|| {
+                FormatRkrga {
+                    format: *pixel_format,
+                }
+                .into()
+            })
     }
 
     fn init_hw_device(&self, _surfaces: &SurfaceSet) -> ArgVec {
@@ -99,14 +110,18 @@ impl HwAccel for Rkmpp {
 
     fn make_decoder(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         video_stream: &ProbeResultVideoStream,
     ) -> Option<HwDecoder> {
-        if self.can_decode(
-            &video_stream.codec,
-            &video_stream.profile,
-            &PixelFormat::parse(&video_stream.pix_fmt),
-        ) {
+        let pixel_format = PixelFormat::parse(&video_stream.pix_fmt);
+        if !ffmpeg_info.capabilities().rkmpp_nv15_swscale_safe && pixel_format.bit_depth() == 10 {
+            log::debug!(
+                "falling back from 10-bit RKMPP decode to software on conservative FFmpeg build"
+            );
+            return None;
+        }
+
+        if self.can_decode(&video_stream.codec, &video_stream.profile, &pixel_format) {
             Some(HwDecoder {
                 args: args!["-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime",],
                 surface: FrameSurface::Rkmpp,
@@ -194,5 +209,68 @@ impl VideoFilterOp for FormatRkrga {
 
     fn as_arg(&self) -> Option<String> {
         Some(format!("scale_rkrga=format={}", self.format.as_arg()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::ffmpeg_info::FfmpegCapabilities;
+    use crate::probe::{CodecType, ProbeResultColorParams};
+
+    fn make_rkmpp() -> Rkmpp {
+        Rkmpp {
+            capabilities: RkmppCapabilities {
+                supported_decoders: HashSet::from([
+                    (VideoFormat::Hevc, 8),
+                    (VideoFormat::Hevc, 10),
+                ]),
+                supported_encoders: HashSet::from([(VideoFormat::H264, 8), (VideoFormat::Hevc, 8)]),
+            },
+        }
+    }
+
+    #[test]
+    fn conservative_build_sets_low_delay_and_skips_10bit_decode() {
+        let rkmpp = make_rkmpp();
+        let conservative = FfmpegInfo::default();
+        let pinned = FfmpegInfo {
+            capabilities: FfmpegCapabilities::all(),
+            ..Default::default()
+        };
+
+        let h264_cons = rkmpp
+            .codec_for_format(&conservative, &EncodeFormat::H264, 8, None, None)
+            .unwrap();
+        assert_eq!(h264_cons.options, args!["-flags", "low_delay"]);
+
+        let h264_pinned = rkmpp
+            .codec_for_format(&pinned, &EncodeFormat::H264, 8, None, None)
+            .unwrap();
+        assert!(h264_pinned.options.is_empty());
+
+        let mut stream = ProbeResultVideoStream {
+            stream_index: 0,
+            codec: String::from("hevc"),
+            codec_type: CodecType::Video,
+            dv_profile: None,
+            profile: String::from("main 10"),
+            height: Some(1080),
+            width: Some(1920),
+            frame_rate: Default::default(),
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            pix_fmt: String::from("yuv420p10le"),
+            color_params: ProbeResultColorParams::default(),
+            field_order: None,
+            rotation: None,
+        };
+        assert!(rkmpp.make_decoder(&conservative, &stream).is_none());
+        assert!(rkmpp.make_decoder(&pinned, &stream).is_some());
+
+        stream.pix_fmt = String::from("yuv420p");
+        assert!(rkmpp.make_decoder(&conservative, &stream).is_some());
     }
 }

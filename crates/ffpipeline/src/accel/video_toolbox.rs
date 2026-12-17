@@ -180,9 +180,11 @@ impl HwAccel for VideoToolbox {
 
     fn codec_for_format(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         match format {
             EncodeFormat::H264 if self.can_encode(format, 8) => Some(VideoCodec {

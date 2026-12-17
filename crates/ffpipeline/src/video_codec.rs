@@ -10,8 +10,8 @@ pub struct MetadataBsf {
 }
 
 impl MetadataBsf {
-    pub(crate) fn is_empty(&self) -> bool {
-        !self.square_pixels && !self.bt709
+    pub fn is_active(&self, tonemapped: bool) -> bool {
+        self.square_pixels || (self.bt709 && tonemapped)
     }
 
     pub(crate) fn as_arg(&self) -> ArgVec {

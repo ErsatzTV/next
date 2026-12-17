@@ -59,9 +59,11 @@ pub trait HwAccel {
     }
     fn codec_for_format(
         &self,
+        ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         video_size: Option<FrameSize>,
+        video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec>;
     /// `bt709` is only applied when the pipeline tonemaps
     fn metadata_bsf(&self, _codec: &VideoCodec) -> Option<MetadataBsf> {

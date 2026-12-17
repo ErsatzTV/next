@@ -572,6 +572,7 @@ unsafe fn probe_with_instance(
 
         let mut supported_decoders = HashMap::new();
         let mut supported_encoders = HashMap::new();
+        let mut decode_dpb_coincide = false;
 
         if let Some(fn_ptr) = get_video_caps {
             let capabilities: PfnGetVideoCapabilities = std::mem::transmute(fn_ptr);
@@ -588,9 +589,16 @@ unsafe fn probe_with_instance(
                 format_properties,
             };
 
-            probe_decoders(physical_device, ext_names, fns, &mut supported_decoders);
+            probe_decoders(
+                physical_device,
+                ext_names,
+                fns,
+                &mut supported_decoders,
+                &mut decode_dpb_coincide,
+            );
             probe_encoders(physical_device, ext_names, fns, &mut supported_encoders);
         } else {
+            decode_dpb_coincide = true;
             log::warn!(
                 "[vulkan] vkGetPhysicalDeviceVideoCapabilitiesKHR not available; \
                  falling back to extension-presence detection"
@@ -624,6 +632,7 @@ unsafe fn probe_with_instance(
             supported_decoders,
             supported_encoders,
             can_import_drm_prime,
+            decode_dpb_coincide,
         })
     }
 }
@@ -633,6 +642,7 @@ unsafe fn probe_decoders(
     ext_names: &HashSet<String>,
     fns: VideoFns,
     out: &mut HashMap<VideoFormat, Vec<u8>>,
+    decode_dpb_coincide: &mut bool,
 ) {
     unsafe {
         // H.264: High for 8-bit, High 10 for 10-bit, as ffmpeg asks for a stream's own profile
@@ -664,6 +674,7 @@ unsafe fn probe_decoders(
                     VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
                     VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
                     fns,
+                    Some(decode_dpb_coincide),
                 ) {
                     depths.push(depth);
                 }
@@ -690,6 +701,7 @@ unsafe fn probe_decoders(
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
                 fns,
+                Some(decode_dpb_coincide),
             ) {
                 depths.push(8);
             }
@@ -707,6 +719,7 @@ unsafe fn probe_decoders(
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
                 fns,
+                Some(decode_dpb_coincide),
             ) {
                 depths.push(10);
             }
@@ -731,6 +744,7 @@ unsafe fn probe_decoders(
                 &profile_info as *const _ as *const c_void,
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
+                Some(decode_dpb_coincide),
             );
             if !depths.is_empty() {
                 out.insert(VideoFormat::Av1, depths);
@@ -774,6 +788,7 @@ unsafe fn probe_encoders(
                     VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
                     VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR,
                     fns,
+                    None,
                 ) {
                     depths.push(depth);
                 }
@@ -800,6 +815,7 @@ unsafe fn probe_encoders(
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
                 fns,
+                None,
             ) {
                 depths.push(8);
             }
@@ -817,6 +833,7 @@ unsafe fn probe_encoders(
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
                 fns,
+                None,
             ) {
                 depths.push(10);
             }
@@ -840,6 +857,7 @@ unsafe fn probe_encoders(
                 &profile_info as *const _ as *const c_void,
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
                 VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
+                None,
             );
             if !depths.is_empty() {
                 out.insert(VideoFormat::Av1, depths);
@@ -898,6 +916,7 @@ unsafe fn enumerate_device_extensions(
 ///
 /// The Vulkan spec requires:
 ///   VkVideoCapabilitiesKHR.pNext → decode/encode caps → codec-specific caps
+#[allow(clippy::too_many_arguments)]
 unsafe fn try_profile(
     physical_device: VkPhysicalDevice,
     codec_op: u32,
@@ -906,6 +925,7 @@ unsafe fn try_profile(
     decode_or_encode_caps_stype: u32,
     codec_caps_stype: u32,
     fns: VideoFns,
+    decode_dpb_coincide: Option<&mut bool>,
 ) -> bool {
     unsafe {
         let profile = VkVideoProfileInfoKHR {
@@ -936,6 +956,15 @@ unsafe fn try_profile(
             return false;
         }
 
+        let is_coincide = decode_or_encode_caps_stype
+            == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR
+            && dec_enc_caps.decode_flags()
+                & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR
+                != 0;
+        if is_coincide && let Some(flag) = decode_dpb_coincide {
+            *flag = true;
+        }
+
         let Some(format_properties) = fns.format_properties else {
             return true;
         };
@@ -944,10 +973,7 @@ unsafe fn try_profile(
         // the profile but have no image format for it
         let image_usage =
             if decode_or_encode_caps_stype == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR {
-                if dec_enc_caps.decode_flags()
-                    & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR
-                    != 0
-                {
+                if is_coincide {
                     VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
                         | VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
                         | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
@@ -998,6 +1024,7 @@ unsafe fn probe_bit_depths(
     profile_p_next: *const c_void,
     decode_or_encode_caps_stype: u32,
     codec_caps_stype: u32,
+    mut decode_dpb_coincide: Option<&mut bool>,
 ) -> Vec<u8> {
     let mut bit_depths = Vec::new();
     for &(flag, value) in BIT_DEPTHS {
@@ -1010,6 +1037,7 @@ unsafe fn probe_bit_depths(
                 decode_or_encode_caps_stype,
                 codec_caps_stype,
                 fns,
+                decode_dpb_coincide.as_deref_mut(),
             )
         } {
             bit_depths.push(value);

@@ -87,10 +87,12 @@ impl HwAccel for Cuda {
                 }
                 .into()
             }
-            // patched pad_cuda (ErsatzTV-ffmpeg 0047) supports 8-, 10- and 16-bit YUV formats
             VideoFilter::Pad(PadFilter { size, .. })
                 if ffmpeg_info.has_video_filter(&KnownVideoFilter::PadCuda)
-                    && pad_cuda_supports_pixel_format(current_state.pixel_format) =>
+                    && pad_cuda_supports_pixel_format(
+                        current_state.pixel_format,
+                        ffmpeg_info.capabilities().cuda_pad_extended_formats,
+                    ) =>
             {
                 PadCuda { size: *size }.into()
             }
@@ -146,7 +148,8 @@ impl HwAccel for Cuda {
     ) -> OverlayFilter {
         match overlay_filter.kind {
             OverlayKind::Software(_)
-                if ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda) =>
+                if ffmpeg_info.capabilities().hw_overlay_honors_visible_size
+                    && ffmpeg_info.has_video_filter(&KnownVideoFilter::OverlayCuda) =>
             {
                 let main_pixel_format = if ffmpeg_info.overlay_cuda_supports_nv12_and_p010() {
                     match current_state.pixel_format {
@@ -187,9 +190,11 @@ impl HwAccel for Cuda {
 
     fn codec_for_format(
         &self,
+        _ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         _bit_depth: u8,
         _video_size: Option<FrameSize>,
+        _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
         match format {
             EncodeFormat::H264 => Some(VideoCodec {
@@ -377,19 +382,30 @@ pub struct PadCuda {
     pub(crate) size: Option<FrameSize>,
 }
 
-fn pad_cuda_supports_pixel_format(pixel_format: PixelFormat) -> bool {
-    pixel_format.bit_depth() == 8
-        || matches!(
-            pixel_format,
-            PixelFormat::Yuv420p10le
-                | PixelFormat::Yuv422p10le
-                | PixelFormat::Yuv444p10le
-                | PixelFormat::Yuv444p16le
-                | PixelFormat::P010
-                | PixelFormat::P210
-                | PixelFormat::P016
-                | PixelFormat::P216
-        )
+fn pad_cuda_supports_pixel_format(pixel_format: PixelFormat, extended: bool) -> bool {
+    let stock_supported = matches!(
+        pixel_format,
+        PixelFormat::Yuv420p
+            | PixelFormat::Yuv444p
+            | PixelFormat::Yuva420p
+            | PixelFormat::Yuva444p
+            | PixelFormat::Nv12
+    );
+    stock_supported
+        || (extended
+            && matches!(
+                pixel_format,
+                PixelFormat::Yuv422p
+                    | PixelFormat::Nv16
+                    | PixelFormat::Yuv420p10le
+                    | PixelFormat::Yuv422p10le
+                    | PixelFormat::Yuv444p10le
+                    | PixelFormat::Yuv444p16le
+                    | PixelFormat::P010
+                    | PixelFormat::P210
+                    | PixelFormat::P016
+                    | PixelFormat::P216
+            ))
 }
 
 impl VideoFilterOp for PadCuda {
@@ -704,6 +720,7 @@ mod tests {
                 supported_decoders: decoders,
                 supported_encoders: HashMap::new(),
                 can_import_drm_prime: false,
+                decode_dpb_coincide: false,
             }),
         );
         let libplacebo = KnownVideoFilter::LibPlacebo.to_string();
@@ -728,7 +745,9 @@ mod tests {
     }
 
     fn gop_options(cuda: &Cuda, format: EncodeFormat, gop: u32, b_frames: bool) -> Vec<String> {
-        let codec = cuda.codec_for_format(&format, 8, None).unwrap();
+        let codec = cuda
+            .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
+            .unwrap();
         cuda.encoder_gop_options(&codec, gop, b_frames)
             .iter()
             .map(|a| a.to_string())
@@ -780,6 +799,7 @@ mod tests {
     fn overlay_ffmpeg_info(options: &[&str]) -> FfmpegInfo {
         let overlay = KnownVideoFilter::OverlayCuda.to_string();
         FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
             video_filters: std::collections::HashSet::from([overlay.clone()]),
             video_filter_options: HashMap::from([(
                 overlay,
@@ -901,6 +921,7 @@ mod tests {
     fn pad_cuda_supports_8bit_and_10bit_formats() {
         let cuda = cuda(4);
         let info = FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
             video_filters: std::collections::HashSet::from([KnownVideoFilter::PadCuda.to_string()]),
             ..Default::default()
         };
@@ -932,6 +953,71 @@ mod tests {
             assert!(
                 matches!(result, VideoFilter::Pad(_)),
                 "expected software Pad fallback for {pf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conservative_pad_cuda_restricts_to_stock_formats() {
+        let cuda = cuda(4);
+        let conservative = FfmpegInfo {
+            video_filters: std::collections::HashSet::from([KnownVideoFilter::PadCuda.to_string()]),
+            ..Default::default()
+        };
+        let opts = VideoFilterOptions::default();
+        let pad = VideoFilter::Pad(PadFilter {
+            size: Some(FrameSize {
+                width: 1920,
+                height: 1080,
+            }),
+            scaling_mode: crate::output_settings::ScalingMode::ScaleAndPad,
+        });
+
+        for pf in [
+            PixelFormat::Yuv420p,
+            PixelFormat::Yuv444p,
+            PixelFormat::Yuva420p,
+            PixelFormat::Yuva444p,
+            PixelFormat::Nv12,
+        ] {
+            assert!(
+                matches!(
+                    cuda.best_filter(&pad, &conservative, &test_state(pf), &opts),
+                    VideoFilter::PadCuda(_)
+                ),
+                "expected stock PadCuda for {pf:?}"
+            );
+        }
+
+        for pf in [
+            PixelFormat::Yuv422p,
+            PixelFormat::Nv16,
+            PixelFormat::P010,
+            PixelFormat::Yuv420p10le,
+            PixelFormat::Bgra,
+        ] {
+            assert!(
+                matches!(
+                    cuda.best_filter(&pad, &conservative, &test_state(pf), &opts),
+                    VideoFilter::Pad(_)
+                ),
+                "expected software Pad fallback for {pf:?} on conservative build"
+            );
+        }
+    }
+
+    #[test]
+    fn conservative_overlay_cuda_falls_back_to_software() {
+        let cuda = cuda(4);
+        let mut conservative = overlay_ffmpeg_info(&["alpha_format"]);
+        conservative.capabilities = crate::ffmpeg_info::FfmpegCapabilities::conservative();
+        let opts = VideoFilterOptions::default();
+
+        for pf in [PixelFormat::Nv12, PixelFormat::Yuv420p, PixelFormat::P010] {
+            let result = cuda.best_overlay(&test_overlay(), &conservative, &test_state(pf), &opts);
+            assert!(
+                matches!(result.kind, OverlayKind::Software(_)),
+                "expected software overlay for {pf:?} without hw_overlay_honors_visible_size"
             );
         }
     }
