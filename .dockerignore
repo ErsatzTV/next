@@ -1,5 +1,6 @@
 .git/
-.github/
+.github/*
+!.github/ffmpeg.json
 .idea/
 docker/
 target/

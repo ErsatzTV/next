@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ffpipeline::capabilities;
 use ffpipeline::capabilities::vulkan::VulkanDevice;
-use ffpipeline::ffmpeg_info::FfmpegInfo;
+use ffpipeline::ffmpeg_info::{AvailableHardware, FfmpegBehaviorProfile, FfmpegInfo};
 use ffpipeline::hw_accel::{HardwareAccel as PipelineAccel, HwAccel};
 use ffpipeline::pipeline::{EncodeFormat, PixelFormat};
 use schemars::JsonSchema;
@@ -42,8 +42,9 @@ const ENCODE_BIT_DEPTHS: [u8; 2] = [8, 10];
 pub struct RuntimeCapability {
     /// The ffmpeg build the channel config selects.
     pub ffmpeg: FfmpegRuntime,
-    /// One entry per probe of every accel this build can probe here, selected or not. VAAPI appears
-    /// once per render node and driver; the others once. `configured` marks the config's entry.
+    /// Hardware capabilities probed per accel on this host, selected or not; FFmpeg
+    /// compatibility restrictions are reported in `ffmpeg.limitations`. VAAPI appears once per
+    /// render node and driver; the others once. `configured` marks the config's entry.
     pub accels: Vec<AccelRuntime>,
 }
 
@@ -52,10 +53,40 @@ pub struct RuntimeCapability {
 pub struct FfmpegRuntime {
     /// Path from the channel config, or `ffmpeg` (found on `PATH`) when it sets none.
     pub path: String,
-    /// Version from `ffmpeg -version`, e.g. `n8.1.2-etv.4`, or `null` when it couldn't be read.
+    /// Version from `ffmpeg -version`, e.g. `n9.1-etv.2`, or `null` when it couldn't be read.
     pub version: Option<String>,
+    /// Compatibility profile based on this build's reported capabilities, independent of
+    /// `recommended_version`.
+    pub profile: FfmpegProfile,
+    /// Recommended ErsatzTV-ffmpeg release tag for this Next build, e.g. `9.1-2`.
+    pub recommended_version: String,
+    /// Release page URL for `recommended_version`.
+    pub recommended_url: String,
     /// Hardware accels the ffmpeg build lists (`ffmpeg -hwaccels`).
     pub hwaccels: Vec<String>,
+    /// Sorted, unique limitation keys applied beyond `accels`. Empty when `profile` is `full`;
+    /// consumers must tolerate unknown keys.
+    pub limitations: Vec<String>,
+}
+
+/// Compatibility profile for the probed ffmpeg build.
+#[derive(Serialize, Deserialize, Debug, JsonSchema, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+#[schemars(title = "FfmpegProfile")]
+pub enum FfmpegProfile {
+    Conservative,
+    Partial,
+    Full,
+}
+
+impl From<FfmpegBehaviorProfile> for FfmpegProfile {
+    fn from(profile: FfmpegBehaviorProfile) -> Self {
+        match profile {
+            FfmpegBehaviorProfile::Conservative => Self::Conservative,
+            FfmpegBehaviorProfile::Partial => Self::Partial,
+            FfmpegBehaviorProfile::Full => Self::Full,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, JsonSchema, PartialEq)]
@@ -150,20 +181,28 @@ pub async fn probe(config: &ChannelConfig) -> Result<RuntimeCapability, ChannelE
     })??;
     let hwaccels = ffmpeg_info.hw_accels();
 
+    let mut available_hw = AvailableHardware::default();
     let accels = platform_accels()
         .into_iter()
         .flat_map(|accel| match accel {
-            HardwareAccel::Vaapi => probe_vaapi(config, &hwaccels),
-            HardwareAccel::Vulkan => probe_vulkan(config, &hwaccels),
-            _ => vec![probe_accel(config, &accel, &hwaccels)],
+            HardwareAccel::Vaapi => probe_vaapi(config, &hwaccels, &mut available_hw),
+            HardwareAccel::Vulkan => probe_vulkan(config, &hwaccels, &mut available_hw),
+            _ => vec![probe_accel(config, &accel, &hwaccels, &mut available_hw)],
         })
         .collect();
+
+    let pin = FfmpegInfo::pinned();
+    let limitations = ffmpeg_info.compatibility_limitations(&available_hw);
 
     Ok(RuntimeCapability {
         ffmpeg: FfmpegRuntime {
             path: ffmpeg_path.display().to_string(),
             version: ffmpeg_info.version().map(String::from),
+            profile: ffmpeg_info.behavior_profile().into(),
+            recommended_version: pin.tag.clone(),
+            recommended_url: pin.url.clone(),
             hwaccels,
+            limitations,
         },
         accels,
     })
@@ -193,10 +232,19 @@ fn platform_accels() -> Vec<HardwareAccel> {
 }
 
 /// A wrong node or driver is the usual VAAPI problem, so try every combination.
-fn probe_vaapi(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime> {
+fn probe_vaapi(
+    config: &ChannelConfig,
+    hwaccels: &[String],
+    available_hw: &mut AvailableHardware,
+) -> Vec<AccelRuntime> {
     let video = &config.normalization.video;
     if !hwaccels.iter().any(|a| a == "vaapi") {
-        return vec![probe_accel(config, &HardwareAccel::Vaapi, hwaccels)];
+        return vec![probe_accel(
+            config,
+            &HardwareAccel::Vaapi,
+            hwaccels,
+            available_hw,
+        )];
     }
 
     let configured_device = vaapi_device(config);
@@ -226,7 +274,7 @@ fn probe_vaapi(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime>
                     ..unprobed(&combo, &HardwareAccel::Vaapi)
                 }
             } else {
-                probe_accel(&combo, &HardwareAccel::Vaapi, hwaccels)
+                probe_accel(&combo, &HardwareAccel::Vaapi, hwaccels, available_hw)
             };
             entry.configured = video.accel == Some(HardwareAccel::Vaapi)
                 && *device == configured_device
@@ -239,13 +287,29 @@ fn probe_vaapi(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime>
 }
 
 /// every device, to help pick `vulkan_device`
-fn probe_vulkan(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime> {
+fn probe_vulkan(
+    config: &ChannelConfig,
+    hwaccels: &[String],
+    available_hw: &mut AvailableHardware,
+) -> Vec<AccelRuntime> {
     if !hwaccels.iter().any(|a| a == "vulkan") {
-        return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)];
+        return vec![probe_accel(
+            config,
+            &HardwareAccel::Vulkan,
+            hwaccels,
+            available_hw,
+        )];
     }
     let devices = match bounded(PROBE_TIMEOUT, capabilities::vulkan::list_devices) {
         Some(Ok(devices)) => devices,
-        Some(Err(_)) => return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)],
+        Some(Err(_)) => {
+            return vec![probe_accel(
+                config,
+                &HardwareAccel::Vulkan,
+                hwaccels,
+                available_hw,
+            )];
+        }
         None => {
             return vec![AccelRuntime {
                 status: AccelStatus::Timeout,
@@ -271,7 +335,12 @@ fn probe_vulkan(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime
     // llvmpipe runs on the CPU
     let gpus: Vec<_> = devices.iter().filter(|d| d.device_type != "cpu").collect();
     if gpus.is_empty() && video.vulkan_device.is_none() {
-        return vec![probe_accel(config, &HardwareAccel::Vulkan, hwaccels)];
+        return vec![probe_accel(
+            config,
+            &HardwareAccel::Vulkan,
+            hwaccels,
+            available_hw,
+        )];
     }
 
     let mut entries = Vec::new();
@@ -284,7 +353,7 @@ fn probe_vulkan(config: &ChannelConfig, hwaccels: &[String]) -> Vec<AccelRuntime
                 ..unprobed(cfg, &HardwareAccel::Vulkan)
             }
         } else {
-            probe_accel(cfg, &HardwareAccel::Vulkan, hwaccels)
+            probe_accel(cfg, &HardwareAccel::Vulkan, hwaccels, available_hw)
         };
         hung |= entry.status == AccelStatus::Timeout;
         entry
@@ -352,7 +421,12 @@ fn unprobed(config: &ChannelConfig, accel: &HardwareAccel) -> AccelRuntime {
     }
 }
 
-fn probe_accel(config: &ChannelConfig, accel: &HardwareAccel, hwaccels: &[String]) -> AccelRuntime {
+fn probe_accel(
+    config: &ChannelConfig,
+    accel: &HardwareAccel,
+    hwaccels: &[String],
+    available_hw: &mut AvailableHardware,
+) -> AccelRuntime {
     let name = enum_name(accel);
     let mut runtime = unprobed(config, accel);
 
@@ -372,6 +446,7 @@ fn probe_accel(config: &ChannelConfig, accel: &HardwareAccel, hwaccels: &[String
 
     match probed {
         Some(Ok(support)) => {
+            record_available_hardware(available_hw, accel, &support.traits);
             runtime.device = support.device.or(runtime.device);
             runtime.decode = support.decode;
             runtime.encode = support.encode;
@@ -416,14 +491,66 @@ fn bounded<T: Send + 'static>(
     rx.recv_timeout(timeout).ok()
 }
 
+#[derive(Default)]
+struct AccelTraits {
+    qsv_fixed_pool: bool,
+    qsv_mpeg2_decode: bool,
+    vaapi_radeonsi: bool,
+    vulkan_coincide: bool,
+}
+
+fn record_available_hardware(
+    available_hw: &mut AvailableHardware,
+    accel: &HardwareAccel,
+    traits: &AccelTraits,
+) {
+    match accel {
+        HardwareAccel::Amf => available_hw.amf = true,
+        HardwareAccel::Cuda => available_hw.cuda = true,
+        HardwareAccel::Qsv => {
+            available_hw.qsv = true;
+            available_hw.qsv_fixed_pool |= traits.qsv_fixed_pool;
+            available_hw.qsv_mpeg2_decode |= traits.qsv_mpeg2_decode;
+        }
+        HardwareAccel::Rkmpp => available_hw.rkmpp = true,
+        HardwareAccel::Vaapi => {
+            available_hw.vaapi = true;
+            available_hw.vaapi_radeonsi |= traits.vaapi_radeonsi;
+        }
+        HardwareAccel::VideoToolbox => available_hw.videotoolbox = true,
+        HardwareAccel::Vulkan => {
+            available_hw.vulkan = true;
+            available_hw.vulkan_coincide |= traits.vulkan_coincide;
+        }
+    }
+}
+
 struct AccelSupport {
     device: Option<String>,
     decode: Vec<DecodeSupport>,
     encode: Vec<EncodeSupport>,
     error: Option<String>,
+    traits: AccelTraits,
 }
 
 fn support(accel: &PipelineAccel) -> AccelSupport {
+    let traits = match accel {
+        PipelineAccel::Qsv(qsv) => AccelTraits {
+            qsv_fixed_pool: qsv.capabilities.requires_fixed_pool(),
+            qsv_mpeg2_decode: qsv.can_decode("mpeg2video", "main", &PixelFormat::Yuv420p),
+            ..AccelTraits::default()
+        },
+        PipelineAccel::Vaapi(vaapi) => AccelTraits {
+            vaapi_radeonsi: vaapi.capabilities.is_mesa_radeonsi(),
+            ..AccelTraits::default()
+        },
+        PipelineAccel::Vulkan(vulkan) => AccelTraits {
+            vulkan_coincide: vulkan.capabilities.decode_dpb_coincide(),
+            ..AccelTraits::default()
+        },
+        _ => AccelTraits::default(),
+    };
+
     let device = match accel {
         PipelineAccel::Vaapi(vaapi) => Some(vaapi.device.clone()),
         PipelineAccel::Amf(amf) => amf
@@ -475,6 +602,7 @@ fn support(accel: &PipelineAccel) -> AccelSupport {
         decode,
         encode,
         error,
+        traits,
     }
 }
 
@@ -531,5 +659,74 @@ mod tests {
         });
         assert_eq!(result, None);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn qsv_support_preserves_raw_decode_and_records_mpeg2_trait() {
+        use std::collections::HashMap;
+
+        use ffpipeline::accel::qsv::Qsv;
+        use ffpipeline::capabilities::qsv::QsvCapabilities;
+        use ffpipeline::ffmpeg_info::FfmpegCapabilities;
+        use ffpipeline::pipeline::VideoFormat as PipelineVideoFormat;
+
+        let encoders = HashMap::from([(PipelineVideoFormat::H264, vec![8])]);
+        let with_mpeg2 = PipelineAccel::Qsv(Qsv {
+            capabilities: QsvCapabilities::test_with_encoders(encoders.clone(), Some((2, 13)))
+                .with_test_decoders(HashMap::from([
+                    (PipelineVideoFormat::H264, vec![8]),
+                    (PipelineVideoFormat::Mpeg2Video, vec![8]),
+                ])),
+        });
+        let without_mpeg2 = PipelineAccel::Qsv(Qsv {
+            capabilities: QsvCapabilities::test_with_encoders(encoders, Some((2, 13)))
+                .with_test_decoders(HashMap::from([(PipelineVideoFormat::H264, vec![8])])),
+        });
+
+        let with_support = support(&with_mpeg2);
+        assert!(
+            with_support
+                .decode
+                .iter()
+                .any(|d| d.format == "mpeg2video" && d.pixel_formats == vec!["yuv420p"])
+        );
+        assert!(with_support.traits.qsv_mpeg2_decode);
+
+        let mut hw_with = AvailableHardware::default();
+        record_available_hardware(&mut hw_with, &HardwareAccel::Qsv, &with_support.traits);
+        let conservative_with =
+            FfmpegCapabilities::conservative().compatibility_limitations(&hw_with);
+        assert!(conservative_with.contains(&String::from("qsv_software_decode")));
+        assert!(conservative_with.contains(&String::from("qsv_mpeg2_software_transcode")));
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&hw_with)
+                .is_empty()
+        );
+
+        let without_support = support(&without_mpeg2);
+        assert!(
+            !without_support
+                .decode
+                .iter()
+                .any(|d| d.format == "mpeg2video")
+        );
+        assert!(!without_support.traits.qsv_mpeg2_decode);
+
+        let mut hw_without = AvailableHardware::default();
+        record_available_hardware(
+            &mut hw_without,
+            &HardwareAccel::Qsv,
+            &without_support.traits,
+        );
+        let conservative_without =
+            FfmpegCapabilities::conservative().compatibility_limitations(&hw_without);
+        assert!(conservative_without.contains(&String::from("qsv_software_decode")));
+        assert!(!conservative_without.contains(&String::from("qsv_mpeg2_software_transcode")));
+        assert!(
+            FfmpegCapabilities::all()
+                .compatibility_limitations(&hw_without)
+                .is_empty()
+        );
     }
 }

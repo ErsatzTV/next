@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ersatztv_channel::describe::Describe;
-use ersatztv_channel::runtime_capability::{AccelStatus, RuntimeCapability};
+use ersatztv_channel::runtime_capability::{AccelStatus, FfmpegProfile, RuntimeCapability};
+use ffpipeline::ffmpeg_info::{FfmpegCapabilities, FfmpegInfo};
 use serde_json::json;
 
 #[test]
@@ -70,13 +71,33 @@ fn run_probe(args: &[&std::ffi::OsStr]) -> RuntimeCapability {
 
 /// an ffmpeg with no hwaccels, so no driver is probed
 #[cfg(unix)]
-fn fake_ffmpeg(dir: &Path) -> PathBuf {
+fn fake_ffmpeg(dir: &Path, version: &str) -> PathBuf {
+    fake_ffmpeg_with_capabilities(dir, version, None)
+}
+
+#[cfg(unix)]
+fn fake_ffmpeg_with_capabilities(
+    dir: &Path,
+    version: &str,
+    capabilities_json: Option<&str>,
+) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
+    let caps_branch = match capabilities_json {
+        Some(json) => format!("'-hide_banner -etv_capabilities') echo '{json}'; exit 0 ;;"),
+        None => String::from("'-hide_banner -etv_capabilities') exit 1 ;;"),
+    };
     let ffmpeg = dir.join("ffmpeg");
     std::fs::write(
         &ffmpeg,
-        "#!/bin/sh\n[ \"$1\" = -version ] && echo 'ffmpeg version n0.0-test Copyright'\nexit 0\n",
+        format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               '-version '*) echo 'ffmpeg version {version} Copyright'; exit 0 ;;\n\
+               {caps_branch}\n\
+             esac\n\
+             exit 0\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -87,11 +108,19 @@ fn fake_ffmpeg(dir: &Path) -> PathBuf {
 #[test]
 fn probe_without_ffmpeg_hwaccels() {
     let dir = tempfile::tempdir().unwrap();
-    let ffmpeg = fake_ffmpeg(dir.path());
+    let ffmpeg = fake_ffmpeg(dir.path(), "n0.0-test");
+    let pin = FfmpegInfo::pinned();
 
     let runtime = probe(&ffmpeg, "vaapi");
     assert_eq!(runtime.ffmpeg.path, ffmpeg.display().to_string());
     assert_eq!(runtime.ffmpeg.version.as_deref(), Some("n0.0-test"));
+    assert_eq!(runtime.ffmpeg.profile, FfmpegProfile::Conservative);
+    assert_eq!(runtime.ffmpeg.recommended_version, pin.tag);
+    assert_eq!(runtime.ffmpeg.recommended_url, pin.url);
+    assert_eq!(
+        runtime.ffmpeg.limitations,
+        vec!["bitmap_subtitles_reopen_input"]
+    );
     assert!(runtime.ffmpeg.hwaccels.is_empty());
     assert!(!runtime.accels.is_empty());
     for accel in &runtime.accels {
@@ -107,6 +136,81 @@ fn probe_without_ffmpeg_hwaccels() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn probe_9_1_2_bridge_reports_full_profile_and_no_limitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin = FfmpegInfo::pinned();
+    let ffmpeg = fake_ffmpeg(dir.path(), "n9.1-etv.2");
+
+    let runtime = run_probe(&["--ffmpeg".as_ref(), ffmpeg.as_os_str()]);
+    assert_eq!(runtime.ffmpeg.profile, FfmpegProfile::Full);
+    assert_eq!(runtime.ffmpeg.recommended_version, pin.tag);
+    assert_eq!(runtime.ffmpeg.recommended_url, pin.url);
+    assert!(runtime.ffmpeg.limitations.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_self_reported_capabilities_reports_full_and_partial_independently_of_pin() {
+    let pin = FfmpegInfo::pinned();
+
+    let full_dir = tempfile::tempdir().unwrap();
+    let full_json = json!({
+        "schema_version": 1,
+        "capabilities": FfmpegCapabilities::ALL_NAMES,
+    })
+    .to_string();
+    let full_ffmpeg =
+        fake_ffmpeg_with_capabilities(full_dir.path(), "n9.1-etv.dev.deadbeef", Some(&full_json));
+    let full_runtime = run_probe(&["--ffmpeg".as_ref(), full_ffmpeg.as_os_str()]);
+    assert_eq!(full_runtime.ffmpeg.profile, FfmpegProfile::Full);
+    assert_eq!(full_runtime.ffmpeg.recommended_version, pin.tag);
+    assert_eq!(full_runtime.ffmpeg.recommended_url, pin.url);
+    assert!(full_runtime.ffmpeg.limitations.is_empty());
+
+    let partial_dir = tempfile::tempdir().unwrap();
+    let partial_json = json!({
+        "schema_version": 1,
+        "capabilities": ["qsv_decode_reliable"],
+    })
+    .to_string();
+    let partial_ffmpeg =
+        fake_ffmpeg_with_capabilities(partial_dir.path(), "n9.1-custom", Some(&partial_json));
+    let partial_runtime = run_probe(&["--ffmpeg".as_ref(), partial_ffmpeg.as_os_str()]);
+    assert_eq!(partial_runtime.ffmpeg.profile, FfmpegProfile::Partial);
+    assert_eq!(partial_runtime.ffmpeg.recommended_version, pin.tag);
+    assert_eq!(partial_runtime.ffmpeg.recommended_url, pin.url);
+    assert_eq!(
+        partial_runtime.ffmpeg.limitations,
+        vec!["bitmap_subtitles_reopen_input"]
+    );
+
+    let scoped_dir = tempfile::tempdir().unwrap();
+    let scoped_json = json!({
+        "schema_version": 1,
+        "capabilities": ["paced_input_handles_sparse_subtitles"],
+    })
+    .to_string();
+    let scoped_ffmpeg =
+        fake_ffmpeg_with_capabilities(scoped_dir.path(), "n9.1-custom", Some(&scoped_json));
+    let scoped_runtime = run_probe(&["--ffmpeg".as_ref(), scoped_ffmpeg.as_os_str()]);
+    assert_eq!(scoped_runtime.ffmpeg.profile, FfmpegProfile::Partial);
+    assert!(
+        scoped_runtime.ffmpeg.limitations.is_empty(),
+        "hardware-scoped limitations must not appear when no hardware accels are available: {:?}",
+        scoped_runtime.ffmpeg.limitations
+    );
+    assert!(
+        scoped_runtime
+            .accels
+            .iter()
+            .all(|a| a.status == AccelStatus::FfmpegMissing),
+        "{:?}",
+        scoped_runtime.accels
+    );
+}
+
 #[test]
 #[ignore = "needs ETV_TEST_FFMPEG (or ffmpeg on PATH); probes this machine's GPUs"]
 fn probe_with_real_ffmpeg() {
@@ -115,6 +219,40 @@ fn probe_with_real_ffmpeg() {
     for configured in ["vulkan", "vaapi"] {
         let runtime = probe(&ffmpeg, configured);
         assert!(runtime.ffmpeg.version.is_some());
+
+        let mut sorted = runtime.ffmpeg.limitations.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(runtime.ffmpeg.limitations, sorted);
+        if runtime.ffmpeg.profile == FfmpegProfile::Full {
+            assert!(runtime.ffmpeg.limitations.is_empty());
+        }
+
+        let available_accels: std::collections::HashSet<&str> = runtime
+            .accels
+            .iter()
+            .filter(|a| a.status == AccelStatus::Available)
+            .map(|a| a.accel.as_str())
+            .collect();
+        for key in &runtime.ffmpeg.limitations {
+            for accel in [
+                "amf",
+                "cuda",
+                "qsv",
+                "rkmpp",
+                "vaapi",
+                "videotoolbox",
+                "vulkan",
+            ] {
+                if key.starts_with(&format!("{accel}_")) {
+                    assert!(
+                        available_accels.contains(accel),
+                        "limitation `{key}` reported without available `{accel}` accel"
+                    );
+                }
+            }
+        }
+
         for accel in &runtime.accels {
             match accel.status {
                 AccelStatus::Available => assert!(accel.error.is_none(), "{accel:?}"),
@@ -137,7 +275,7 @@ fn probe_with_real_ffmpeg() {
 #[test]
 fn probe_without_config() {
     let dir = tempfile::tempdir().unwrap();
-    let ffmpeg = fake_ffmpeg(dir.path());
+    let ffmpeg = fake_ffmpeg(dir.path(), "n0.0-test");
 
     let runtime = run_probe(&["--ffmpeg".as_ref(), ffmpeg.as_os_str()]);
     assert_eq!(runtime.ffmpeg.path, ffmpeg.display().to_string());

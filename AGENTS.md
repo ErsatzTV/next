@@ -83,6 +83,9 @@ cargo test --package ffpipeline --test qsv -- --ignored --test-threads 1   # als
 # Point integration tests at a specific ffmpeg build
 ETV_TEST_FFMPEG=/path/to/ffmpeg ETV_TEST_FFPROBE=/path/to/ffprobe cargo test --package ffpipeline -- --ignored --test-threads 1
 
+# Override FFmpeg behavior capabilities for integration tests (`all`, `conservative`/`none`, or comma-separated names)
+ETV_TEST_FFMPEG_CAPABILITIES=conservative cargo test --package ffpipeline --test qsv -- --ignored --test-threads 1
+
 # Linux only: signal/orphan tests for the channel binary (ffmpeg must not outlive it); same env vars
 cargo test --package ersatztv-channel --test signals -- --ignored
 
@@ -109,15 +112,20 @@ It does **not** run the integration suites; those are the contributor's responsi
   assertions. A failure seen only under parallel execution is not a bug report.
 - Hardware suites (`tests/{amf,cuda,qsv,rkmpp,vaapi,videotoolbox}.rs`) fail when the ffmpeg build lacks the hwaccel,
   the device cannot be opened, or capability probing reports nothing, so only run the suites for hardware you have.
-  Each test also asserts that the pipeline's decode/encode choice matches what the accel's capability probe reports
-  (`assert_accel_usage` in `tests/common/mod.rs`), so a device that genuinely lacks e.g. a HEVC encoder passes on
-  the software path while a probe or pipeline regression that silently falls back to software fails.
-- The software suite requires `ffmpeg`/`ffprobe` on `PATH` (or `ETV_TEST_FFMPEG`/`ETV_TEST_FFPROBE`) and assumes the
-  ErsatzTV ffmpeg build (github.com/ErsatzTV/ErsatzTV-ffmpeg); stock ffmpeg lacks some patched filters and will fail
-  the tests that need them. `ETV_TEST_DISABLED_FILTERS=<comma list>` hides filters from `FfmpegInfo` for a whole run
-  so the pipeline builder takes its fallback path; it exists for ad-hoc fallback testing, not to make a stock-ffmpeg run
-  pass. A fallback worth keeping belongs in a test that sets `TestOutputParams::disabled_filters` instead (e.g.
-  `pad_opencl` in `tests/vaapi.rs`), which also asserts the hidden filter is absent from the pipeline.
+  Each test asserts decode, fallback, and encode usage independently of production selection (`assert_accel_usage` in
+  `tests/common/mod.rs`), deriving expectations from device capabilities and `FfmpegInfo` capabilities rather than
+  calling `make_decoder`/`codec_for_format`. A device that genuinely lacks a feature or an intentional conservative
+  fallback passes on the expected software path, while an unintended regression to software fails.
+- Both pinned ErsatzTV-ffmpeg (`github.com/ErsatzTV/ErsatzTV-ffmpeg`) and stock FFmpeg `n9.1` run the software and
+  hardware suites (using `ffmpeg`/`ffprobe` on `PATH` or `ETV_TEST_FFMPEG`/`ETV_TEST_FFPROBE`). `FfmpegInfo` reads
+  behavior capabilities from `ffmpeg -hide_banner -etv_capabilities` (patch 0053) with an explicit compatibility bridge
+  for `9.1-2`; stock builds and pre-0053 develop builds lack the report and default to `conservative`, applying
+  conservative fallbacks for missing patches. `ETV_TEST_FFMPEG_CAPABILITIES` overrides those capabilities in tests
+  (`all`, `conservative`/`none`, or comma-separated capability names; unknown names fail), which exercises selection
+  but does not reproduce stock FFmpeg runtime bugs. `ETV_TEST_DISABLED_FILTERS=<comma list>` hides filters from
+  `FfmpegInfo` for ad-hoc fallback testing; a fallback worth keeping belongs in a test that sets
+  `TestOutputParams::disabled_filters` instead (e.g. `pad_opencl` in `tests/vaapi.rs`), which also asserts the hidden
+  filter is absent from the pipeline.
 - Every suite, software included, runs the same shared tests: the `shared_tests!` macro in
   `tests/common/shared.rs` defines them once and each suite file only supplies its accel probe. Accel-specific
   tests go in the suite file below the macro call, and only when they cover something the shared tests cannot (a

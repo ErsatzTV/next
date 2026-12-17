@@ -349,6 +349,10 @@ impl ChannelSession {
         )
         .await?;
 
+        if let Some(warning) = self.ffmpeg_info.conservative_warning() {
+            log::warn!("{warning}");
+        }
+
         log::debug!("ffmpeg info: {:?}", self.ffmpeg_info);
 
         self.hw_accel = hw_accel.await;
