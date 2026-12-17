@@ -104,6 +104,65 @@ struct CopyResume {
     keyframe: Keyframe,
 }
 
+#[derive(Default)]
+struct FrameMetadataProbeState {
+    unsupported: bool,
+}
+
+impl FrameMetadataProbeState {
+    async fn fill_missing(
+        &mut self,
+        probe_deps: &probe::ProbeDeps<'_>,
+        ffmpeg_info: &FfmpegInfo,
+        video_source: &PlayoutItemSource,
+        input_settings: &mut InputSettings,
+        output_settings: &OutputSettings,
+    ) {
+        if self.unsupported || !supports_supplemental_frame_metadata_probe(video_source) {
+            return;
+        }
+
+        let Some(stream_index) =
+            probe::needs_frame_metadata_probe(ffmpeg_info, input_settings, output_settings)
+        else {
+            return;
+        };
+
+        let in_point = input_settings.video_input.in_point;
+        match probe::probe_stream_frame_metadata(
+            probe_deps,
+            &input_settings.video_input.input_source,
+            stream_index,
+            in_point,
+        )
+        .await
+        {
+            probe::FrameMetadataProbeOutcome::Probed(meta) => {
+                for stream in input_settings.video_input.probe_result.streams.iter_mut() {
+                    if let ProbeResultStream::Video(video) = stream
+                        && video.stream_index == stream_index
+                    {
+                        video.closed_captions = video.closed_captions.or(meta.closed_captions);
+                        video.refs = video.refs.or(meta.refs);
+                        break;
+                    }
+                }
+            }
+            probe::FrameMetadataProbeOutcome::Unsupported => {
+                self.unsupported = true;
+                log::warn!(
+                    "ffprobe at {} does not support -analyze_frames; skipping supplemental \
+                     frame-metadata probes for this session",
+                    probe_deps.ffprobe_path.display()
+                );
+            }
+            // Not cached, so one failure doesn't disable probing for later items;
+            // a slow HTTP source can add up to 5 s per item start.
+            probe::FrameMetadataProbeOutcome::Failed => {}
+        }
+    }
+}
+
 pub struct ChannelSession {
     channel_config: ChannelConfig,
     playout_loader: PlayoutLoader,
@@ -138,6 +197,7 @@ pub struct ChannelSession {
     libplacebo_shader_cache: Option<PathBuf>,
     // after one failure, fallbacks use black so the fallback itself can't keep failing
     background_image_failed: bool,
+    frame_metadata_probe: FrameMetadataProbeState,
 }
 
 impl ChannelSession {
@@ -258,6 +318,7 @@ impl ChannelSession {
             input_starts: HashMap::new(),
             dynamic_http_client,
             background_image_failed: false,
+            frame_metadata_probe: FrameMetadataProbeState::default(),
         })
     }
 
@@ -883,6 +944,20 @@ impl ChannelSession {
             input_settings.subtitle_input = None;
         }
 
+        let probe_deps = probe::ProbeDeps {
+            ffprobe_path: &self.ffprobe_path,
+            ffmpeg_path: &self.ffmpeg_path,
+        };
+        self.frame_metadata_probe
+            .fill_missing(
+                &probe_deps,
+                &self.ffmpeg_info,
+                &video_source,
+                &mut input_settings,
+                &output_settings,
+            )
+            .await;
+
         let mut pipeline_result =
             pipeline::generate_pipeline(&self.ffmpeg_info, input_settings, output_settings)?;
         pipeline_result.optimize()?;
@@ -1251,7 +1326,7 @@ impl ChannelSession {
                 let path = input.input_path().ok_or(ChannelError::ProbeHintFailure)?;
                 let mut result = probe_hint_to_result(hint, path);
                 self.fill_missing_rotation(&mut result, input).await;
-                self.fill_missing_hdr10_metadata(&mut result, hint, input)
+                self.fill_missing_hdr10_metadata(&mut result, src, hint, input)
                     .await;
                 Ok(result)
             }
@@ -1289,10 +1364,13 @@ impl ChannelSession {
     async fn fill_missing_hdr10_metadata(
         &self,
         result: &mut ProbeResult,
+        source: &PlayoutItemSource,
         hint: &ProbeHint,
         input: &InputSource,
     ) {
-        if !matches!(input, InputSource::Local(_) | InputSource::Http(_)) {
+        if !source_is_safe_to_reopen(source)
+            || !matches!(input, InputSource::Local(_) | InputSource::Http(_))
+        {
             return;
         }
 
@@ -2081,6 +2159,18 @@ fn source_is_live(source: &PlayoutItemSource) -> bool {
     )
 }
 
+fn source_is_safe_to_reopen(source: &PlayoutItemSource) -> bool {
+    match source {
+        PlayoutItemSource::Local { .. } => true,
+        PlayoutItemSource::Http { is_live, .. } => *is_live != Some(true),
+        _ => false,
+    }
+}
+
+fn supports_supplemental_frame_metadata_probe(source: &PlayoutItemSource) -> bool {
+    source.probe_hint().is_none() && source_is_safe_to_reopen(source)
+}
+
 fn probe_hint_to_result(hint: &ProbeHint, path: String) -> ProbeResult {
     let video = hint.video.iter().map(|v| {
         ProbeResultStream::Video(Box::new(ProbeResultVideoStream {
@@ -2101,6 +2191,8 @@ fn probe_hint_to_result(hint: &ProbeHint, path: String) -> ProbeResult {
             },
             field_order: v.field_order.clone(),
             rotation: v.rotation,
+            closed_captions: None,
+            refs: None,
             frame_rate: v
                 .frame_rate
                 .as_deref()
@@ -2132,6 +2224,8 @@ fn probe_hint_to_result(hint: &ProbeHint, path: String) -> ProbeResult {
             color_params: ProbeResultColorParams::default(),
             field_order: None,
             rotation: None,
+            closed_captions: None,
+            refs: None,
             frame_rate: FrameRate::default(),
             sample_aspect_ratio: None,
             display_aspect_ratio: None,
@@ -2507,5 +2601,410 @@ mod tests {
             assert_eq!(rate, expected);
             assert!(params.ends_with(&format!(":r={rate}")));
         }
+    }
+
+    #[test]
+    fn source_safety_skips_hints_live_and_one_shot_sources() {
+        let hint = ProbeHint {
+            duration_ms: Some(60_000),
+            format_name: Some(String::from("matroska")),
+            video: vec![],
+            audio: vec![],
+            subtitle: vec![],
+        };
+        let local_unhinted = PlayoutItemSource::Local {
+            path: String::from("/tmp/movie.mkv"),
+            in_point_ms: None,
+            out_point_ms: None,
+            probe_hint: None,
+        };
+        let local_hinted = PlayoutItemSource::Local {
+            path: String::from("/tmp/movie.mkv"),
+            in_point_ms: None,
+            out_point_ms: None,
+            probe_hint: Some(hint.clone()),
+        };
+        let http_vod = PlayoutItemSource::Http {
+            uri: String::from("http://example.com/movie.mkv"),
+            is_live: Some(false),
+            in_point_ms: None,
+            out_point_ms: None,
+            headers: None,
+            user_agent: None,
+            timeout_us: None,
+            reconnect: None,
+            reconnect_delay_max: None,
+            keep_alive: None,
+            probe_hint: None,
+        };
+        let http_live = PlayoutItemSource::Http {
+            uri: String::from("http://example.com/live.ts"),
+            is_live: Some(true),
+            in_point_ms: None,
+            out_point_ms: None,
+            headers: None,
+            user_agent: None,
+            timeout_us: None,
+            reconnect: None,
+            reconnect_delay_max: None,
+            keep_alive: None,
+            probe_hint: None,
+        };
+        let http_hinted = PlayoutItemSource::Http {
+            uri: String::from("http://example.com/movie.mkv"),
+            is_live: Some(false),
+            in_point_ms: None,
+            out_point_ms: None,
+            headers: None,
+            user_agent: None,
+            timeout_us: None,
+            reconnect: None,
+            reconnect_delay_max: None,
+            keep_alive: None,
+            probe_hint: Some(hint),
+        };
+        let script = PlayoutItemSource::Script {
+            command: String::from("yt-dlp"),
+            args: vec![],
+            is_live: Some(false),
+            probe_hint: None,
+        };
+        let rtsp = PlayoutItemSource::Rtsp {
+            uri: String::from("rtsp://example.com/stream"),
+            timeout_us: None,
+            probe_hint: None,
+        };
+
+        assert!(supports_supplemental_frame_metadata_probe(&local_unhinted));
+        assert!(supports_supplemental_frame_metadata_probe(&http_vod));
+        assert!(!supports_supplemental_frame_metadata_probe(&local_hinted));
+        assert!(!supports_supplemental_frame_metadata_probe(&http_hinted));
+        assert!(!supports_supplemental_frame_metadata_probe(&http_live));
+        assert!(!supports_supplemental_frame_metadata_probe(&script));
+        assert!(!supports_supplemental_frame_metadata_probe(&rtsp));
+
+        assert!(source_is_safe_to_reopen(&local_hinted));
+        assert!(source_is_safe_to_reopen(&http_hinted));
+        assert!(!source_is_safe_to_reopen(&http_live));
+        assert!(!source_is_safe_to_reopen(&script));
+        assert!(!source_is_safe_to_reopen(&rtsp));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_metadata_probe_state_respects_hints_selection_and_unsupported_sticky_skip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use ffpipeline::accel::qsv::Qsv;
+        use ffpipeline::capabilities::qsv::QsvCapabilities;
+        use ffpipeline::ffmpeg_info::FfmpegCapabilities;
+        use ffpipeline::hw_accel::HardwareAccel;
+        use ffpipeline::output_settings::CopyPolicy;
+        use ffpipeline::pipeline::{EncodeFormat, VideoFormat};
+        use ffpipeline::probe::{
+            CodecType, ProbeResultAudioStream, ProbeResultColorParams, ProbeResultVideoStream,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let conservative = FfmpegInfo::software_defaults().with_encoder("h264_qsv");
+        let pinned = conservative
+            .clone()
+            .with_capabilities(FfmpegCapabilities::all());
+
+        let mut qsv_encoders = HashMap::new();
+        qsv_encoders.insert(VideoFormat::H264, vec![8]);
+        let qsv = HardwareAccel::Qsv(Qsv {
+            capabilities: QsvCapabilities::test_with_encoders(qsv_encoders, Some((2, 17))),
+        });
+
+        let make_video = |stream_index: u32, codec: &str| ProbeResultVideoStream {
+            stream_index,
+            codec: String::from(codec),
+            codec_type: CodecType::Video,
+            dv_profile: None,
+            profile: String::from("main"),
+            height: Some(1080),
+            width: Some(1920),
+            frame_rate: FrameRate::default(),
+            sample_aspect_ratio: Some(String::from("1:1")),
+            display_aspect_ratio: Some(String::from("16:9")),
+            pix_fmt: String::from("yuv420p"),
+            color_params: ProbeResultColorParams::default(),
+            field_order: None,
+            rotation: Some(0),
+            closed_captions: None,
+            refs: None,
+        };
+
+        let make_inputs = |videos: Vec<ProbeResultVideoStream>, selected: u32| {
+            let mut streams: Vec<ProbeResultStream> = videos
+                .into_iter()
+                .map(|v| ProbeResultStream::Video(Box::new(v)))
+                .collect();
+            streams.push(ProbeResultStream::Audio(ProbeResultAudioStream {
+                stream_index: 10,
+                codec: String::from("aac"),
+                channels: 2,
+            }));
+            let probe = ProbeResult {
+                path: String::from("/tmp/movie.mkv"),
+                format_name: Some(String::from("matroska")),
+                duration: Some(Duration::from_secs(60)),
+                streams,
+            };
+            let source = InputSource::Local(LocalInputSource {
+                path: String::from("/tmp/movie.mkv"),
+            });
+            InputSettings {
+                start: datetime!(2026-01-01 12:00 UTC),
+                playout_offset: Duration::ZERO,
+                audio_input: ProbedInput {
+                    input_source: source.clone(),
+                    in_point: Duration::ZERO,
+                    out_point: Duration::from_secs(60),
+                    probe_result: probe.clone(),
+                    stream_index: Some(10),
+                },
+                video_input: ProbedInput {
+                    input_source: source,
+                    in_point: Duration::from_secs(5),
+                    out_point: Duration::from_secs(60),
+                    probe_result: probe,
+                    stream_index: Some(selected),
+                },
+                subtitle_input: None,
+                graphics_inputs: Vec::new(),
+                channel_number: None,
+                video_copy_seek: None,
+                video_copy_blockers: Vec::new(),
+            }
+        };
+
+        let make_output = |accel: Option<HardwareAccel>, copy: Option<CopyPolicy<VideoFormat>>| {
+            let norm: NormalizationConfig =
+                serde_json::from_value(json!({ "audio": {}, "video": {} })).unwrap();
+            let (audio, mut video) = stream_output_settings(&norm);
+            video.copy = copy;
+            video.transcode.format = EncodeFormat::H264;
+            OutputSettings {
+                audio,
+                video,
+                accel,
+                format: ffpipeline::output_format::OutputFormat::Hls {
+                    playlist: String::from("out.m3u8"),
+                    segment_template: String::from("seg_%06d.ts"),
+                    troubleshoot: false,
+                },
+                pts_offset: None,
+                realtime: false,
+                is_live: false,
+                frame_rate: None,
+                subtitle_mode: SubtitleMode::Burn,
+                fonts_folder: None,
+                subtitle_force_style: None,
+                reports_folder: None,
+                report_id: None,
+            }
+        };
+
+        let local_unhinted = PlayoutItemSource::Local {
+            path: String::from("/tmp/movie.mkv"),
+            in_point_ms: None,
+            out_point_ms: None,
+            probe_hint: None,
+        };
+        let local_hinted = PlayoutItemSource::Local {
+            path: String::from("/tmp/movie.mkv"),
+            in_point_ms: None,
+            out_point_ms: None,
+            probe_hint: Some(ProbeHint {
+                duration_ms: Some(60_000),
+                format_name: Some(String::from("matroska")),
+                video: vec![],
+                audio: vec![],
+                subtitle: vec![],
+            }),
+        };
+
+        let call_log = dir.path().join("calls.log");
+        let recording_stub = write_stub(
+            "ffprobe-record",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho '{{\"streams\":[{{\"closed_captions\":1}}]}}'\n",
+                call_log.display()
+            ),
+        );
+        let deps = probe::ProbeDeps {
+            ffprobe_path: &recording_stub,
+            ffmpeg_path: &recording_stub,
+        };
+        let mut state = FrameMetadataProbeState::default();
+
+        let mut hinted_in = make_inputs(vec![make_video(0, "hevc")], 0);
+        state
+            .fill_missing(
+                &deps,
+                &conservative,
+                &local_hinted,
+                &mut hinted_in,
+                &make_output(Some(qsv.clone()), None),
+            )
+            .await;
+
+        let mut copy_in = make_inputs(vec![make_video(0, "hevc")], 0);
+        state
+            .fill_missing(
+                &deps,
+                &conservative,
+                &local_unhinted,
+                &mut copy_in,
+                &make_output(
+                    Some(qsv.clone()),
+                    Some(CopyPolicy {
+                        formats: vec![VideoFormat::Hevc],
+                    }),
+                ),
+            )
+            .await;
+
+        // conservative QSV MPEG-2 is full software
+        let mut mpeg2_in = make_inputs(vec![make_video(0, "mpeg2video")], 0);
+        state
+            .fill_missing(
+                &deps,
+                &conservative,
+                &local_unhinted,
+                &mut mpeg2_in,
+                &make_output(Some(qsv.clone()), None),
+            )
+            .await;
+
+        let mut full_in = make_inputs(vec![make_video(0, "hevc")], 0);
+        state
+            .fill_missing(
+                &deps,
+                &pinned,
+                &local_unhinted,
+                &mut full_in,
+                &make_output(Some(qsv.clone()), None),
+            )
+            .await;
+
+        assert!(!call_log.exists(), "skipped paths must not invoke ffprobe");
+
+        let mut multi_in = make_inputs(vec![make_video(0, "hevc"), make_video(2, "hevc")], 2);
+        state
+            .fill_missing(
+                &deps,
+                &conservative,
+                &local_unhinted,
+                &mut multi_in,
+                &make_output(Some(qsv.clone()), None),
+            )
+            .await;
+        let lines: Vec<String> = std::fs::read_to_string(&call_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("-select_streams 2"), "{lines:?}");
+        assert!(
+            lines[0].contains("-read_intervals %+#60,5.000%+#60"),
+            "{lines:?}"
+        );
+        let unselected = match &multi_in.video_input.probe_result.streams[0] {
+            ProbeResultStream::Video(v) => v,
+            _ => unreachable!(),
+        };
+        let selected = match &multi_in.video_input.probe_result.streams[1] {
+            ProbeResultStream::Video(v) => v,
+            _ => unreachable!(),
+        };
+        assert_eq!(unselected.closed_captions, None);
+        assert_eq!(selected.closed_captions, Some(true));
+
+        let unsup_log = dir.path().join("unsup.log");
+        let unsup_stub = write_stub(
+            "ffprobe-unsup",
+            &format!(
+                "#!/bin/sh\necho call >> '{}'\necho \"Unrecognized option 'analyze_frames'.\" >&2\nexit 1\n",
+                unsup_log.display()
+            ),
+        );
+        let unsup_deps = probe::ProbeDeps {
+            ffprobe_path: &unsup_stub,
+            ffmpeg_path: &unsup_stub,
+        };
+        let mut unsup_state = FrameMetadataProbeState::default();
+        for _ in 0..2 {
+            let mut input = make_inputs(vec![make_video(0, "hevc")], 0);
+            unsup_state
+                .fill_missing(
+                    &unsup_deps,
+                    &conservative,
+                    &local_unhinted,
+                    &mut input,
+                    &make_output(Some(qsv.clone()), None),
+                )
+                .await;
+        }
+        assert!(unsup_state.unsupported);
+        assert_eq!(
+            std::fs::read_to_string(&unsup_log).unwrap().lines().count(),
+            1
+        );
+
+        let flaky_log = dir.path().join("flaky.log");
+        let flaky_stub = write_stub(
+            "ffprobe-flaky",
+            &format!(
+                "#!/bin/sh\necho call >> '{0}'\nif [ \"$(wc -l < '{0}')\" -eq 1 ]; then\n  echo 'Invalid data' >&2\n  exit 1\nfi\necho '{{\"streams\":[{{\"closed_captions\":0}}]}}'\n",
+                flaky_log.display()
+            ),
+        );
+        let flaky_deps = probe::ProbeDeps {
+            ffprobe_path: &flaky_stub,
+            ffmpeg_path: &flaky_stub,
+        };
+        let mut flaky_state = FrameMetadataProbeState::default();
+        let mut first = make_inputs(vec![make_video(0, "hevc")], 0);
+        flaky_state
+            .fill_missing(
+                &flaky_deps,
+                &conservative,
+                &local_unhinted,
+                &mut first,
+                &make_output(Some(qsv.clone()), None),
+            )
+            .await;
+        assert!(!flaky_state.unsupported);
+
+        let mut second = make_inputs(vec![make_video(0, "hevc")], 0);
+        flaky_state
+            .fill_missing(
+                &flaky_deps,
+                &conservative,
+                &local_unhinted,
+                &mut second,
+                &make_output(Some(qsv), None),
+            )
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(&flaky_log).unwrap().lines().count(),
+            2
+        );
+        let second_video = match &second.video_input.probe_result.streams[0] {
+            ProbeResultStream::Video(v) => v,
+            _ => unreachable!(),
+        };
+        assert_eq!(second_video.closed_captions, Some(false));
     }
 }

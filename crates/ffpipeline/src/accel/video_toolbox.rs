@@ -180,12 +180,21 @@ impl HwAccel for VideoToolbox {
 
     fn codec_for_format(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
-        _video_stream: Option<&ProbeResultVideoStream>,
+        video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
+        if !ffmpeg_info.capabilities().videotoolbox_caption_sei_reliable
+            && video_stream.is_some_and(|s| s.closed_captions == Some(true))
+        {
+            log::debug!(
+                "falling back from VideoToolbox encode to software for stream with closed captions"
+            );
+            return None;
+        }
+
         match format {
             EncodeFormat::H264 if self.can_encode(format, 8) => Some(VideoCodec {
                 codec_name: "h264_videotoolbox",
@@ -235,9 +244,24 @@ impl HwAccel for VideoToolbox {
 
     fn make_decoder(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         video_stream: &ProbeResultVideoStream,
     ) -> Option<HwDecoder> {
+        // Intel Mac VT H.264 decode rejects >= 11 refs without 0020's retry
+        if cfg!(target_arch = "x86_64")
+            && !ffmpeg_info
+                .capabilities()
+                .videotoolbox_hw_decode_fallback_reliable
+            && video_stream.codec == "h264"
+            && video_stream.refs.is_some_and(|r| r >= 11)
+        {
+            log::debug!(
+                "falling back from VideoToolbox H.264 decode to software for high-ref stream (refs={:?})",
+                video_stream.refs
+            );
+            return None;
+        }
+
         if !self.can_decode_stream(video_stream) {
             return None;
         }
@@ -481,6 +505,8 @@ mod tests {
             color_params: Default::default(),
             field_order: Some(String::from(field_order)),
             rotation: None,
+            closed_captions: None,
+            refs: None,
         }
     }
 
@@ -1206,22 +1232,6 @@ mod tests {
     }
 
     #[test]
-    fn only_vt_encoders_require_limited_range() {
-        let vt = video_toolbox();
-        let codec = |codec_name| VideoCodec {
-            codec_name,
-            options: Vec::new(),
-            preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
-            preferred_pixel_format_10bit: None,
-            preferred_surface: FrameSurface::VideoToolbox,
-            also_accepts: &[],
-        };
-        assert!(vt.encoder_requires_limited_range(&codec("h264_videotoolbox")));
-        assert!(vt.encoder_requires_limited_range(&codec("hevc_videotoolbox")));
-        assert!(!vt.encoder_requires_limited_range(&codec("libx264")));
-    }
-
-    #[test]
     fn full_range_stream_decodes_in_software() {
         let vt = video_toolbox();
         let mut stream = video_stream("h264", "progressive");
@@ -1243,5 +1253,82 @@ mod tests {
         pq.color_params.color_range = Some(String::from("pc"));
         pq.color_params.color_transfer = Some(String::from("smpte2084"));
         assert!(vt.make_decoder(&FfmpegInfo::default(), &pq).is_some());
+    }
+
+    #[test]
+    fn only_vt_encoders_require_limited_range() {
+        let vt = video_toolbox();
+        let codec = |codec_name| VideoCodec {
+            codec_name,
+            options: Vec::new(),
+            preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
+            preferred_pixel_format_10bit: None,
+            preferred_surface: FrameSurface::VideoToolbox,
+            also_accepts: &[],
+        };
+        assert!(vt.encoder_requires_limited_range(&codec("h264_videotoolbox")));
+        assert!(vt.encoder_requires_limited_range(&codec("hevc_videotoolbox")));
+        assert!(!vt.encoder_requires_limited_range(&codec("libx264")));
+    }
+
+    #[test]
+    fn conservative_build_avoids_vt_encode_for_captioned_streams() {
+        let vt = VideoToolbox::new(VideoToolboxCapabilities {
+            supported_decoders: HashSet::from([(VideoFormat::H264, 8)]),
+            supported_interlaced_decoders: HashSet::new(),
+            supported_encoders: HashSet::from([(VideoFormat::H264, 8), (VideoFormat::Hevc, 8)]),
+        });
+        let conservative = FfmpegInfo::default();
+        let pinned = FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+            ..Default::default()
+        };
+
+        let mut captioned = video_stream("h264", "progressive");
+        captioned.closed_captions = Some(true);
+
+        for format in [EncodeFormat::H264, EncodeFormat::Hevc] {
+            assert!(
+                vt.codec_for_format(&conservative, &format, 8, None, Some(&captioned))
+                    .is_none()
+            );
+            assert!(
+                vt.codec_for_format(&pinned, &format, 8, None, Some(&captioned))
+                    .is_some()
+            );
+        }
+
+        captioned.closed_captions = Some(false);
+        assert!(
+            vt.codec_for_format(
+                &conservative,
+                &EncodeFormat::H264,
+                8,
+                None,
+                Some(&captioned)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn conservative_build_gates_high_ref_h264_decode_on_x86_64() {
+        let vt = video_toolbox();
+        let conservative = FfmpegInfo::default();
+        let pinned = FfmpegInfo {
+            capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+            ..Default::default()
+        };
+
+        let mut high_ref = video_stream("h264", "progressive");
+        high_ref.refs = Some(16);
+        assert_eq!(
+            vt.make_decoder(&conservative, &high_ref).is_none(),
+            cfg!(target_arch = "x86_64")
+        );
+        assert!(vt.make_decoder(&pinned, &high_ref).is_some());
+
+        high_ref.refs = Some(4);
+        assert!(vt.make_decoder(&conservative, &high_ref).is_some());
     }
 }

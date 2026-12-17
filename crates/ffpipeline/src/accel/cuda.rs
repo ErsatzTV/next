@@ -703,6 +703,8 @@ mod tests {
             },
             field_order: None,
             rotation: None,
+            closed_captions: None,
+            refs: None,
         }
     }
 

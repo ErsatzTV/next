@@ -266,6 +266,8 @@ mod tests {
             color_params: ProbeResultColorParams::default(),
             field_order: None,
             rotation: None,
+            closed_captions: None,
+            refs: None,
         };
         assert!(rkmpp.make_decoder(&conservative, &stream).is_none());
         assert!(rkmpp.make_decoder(&pinned, &stream).is_some());
