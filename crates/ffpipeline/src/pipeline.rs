@@ -731,6 +731,7 @@ impl Pipeline {
             if let Some(reason) = qsv_software_fallback_reason(
                 ffmpeg_info,
                 qsv,
+                video_stream,
                 audio_codec == AudioCodec::Copy,
                 has_loudnorm,
                 distinct_audio_input,
@@ -2262,10 +2263,20 @@ fn copy_decisions(
 pub(crate) fn qsv_software_fallback_reason(
     ffmpeg_info: &FfmpegInfo,
     qsv: &crate::accel::qsv::Qsv,
+    video_stream: &ProbeResultVideoStream,
     audio_copy: bool,
     has_loudnorm: bool,
     distinct_audio_input: bool,
 ) -> Option<&'static str> {
+    // Windows fixed-pool QSV (< 2.9) without 0003/0014/0015: D3D11 VPP/overlay allocation fails
+    // and hwupload/hwdownload fail intermittently.
+    if cfg!(target_os = "windows")
+        && !ffmpeg_info.capabilities().qsv_fixed_pool_d3d11_reliable
+        && qsv.capabilities.requires_fixed_pool()
+    {
+        return Some("Windows fixed-pool QSV");
+    }
+
     // Without 0031, -shortest queues ~94 frames (loudnorm) or ~301 (separate inputs), exhausting
     // a fixed QSV pool (< 2.9).
     if !ffmpeg_info
@@ -2276,6 +2287,12 @@ pub(crate) fn qsv_software_fallback_reason(
         && (has_loudnorm || distinct_audio_input)
     {
         return Some("fixed-pool QSV without sync-queue head scheduling");
+    }
+
+    // Software-decoded MPEG-2 can carry repeat_pict=1 (soft telecine); qsvvpp maps it to
+    // MFX_PICSTRUCT_FIELD_REPEATED and qsvenc emits non-monotonic DTS, on stock and pinned builds.
+    if video_stream.codec == "mpeg2video" && qsv.make_decoder(ffmpeg_info, video_stream).is_none() {
+        return Some("software-decoded MPEG-2 on QSV");
     }
 
     None
@@ -3938,7 +3955,8 @@ mod tests {
             video_filters: [crate::ffmpeg_info::KnownVideoFilter::VppQsv.to_string()].into(),
             ..FfmpegInfo::software_defaults()
         }
-        .with_encoder("h264_qsv");
+        .with_encoder("h264_qsv")
+        .with_capabilities(crate::ffmpeg_info::FfmpegCapabilities::all());
         let mut input = multichannel_ac3_input("main.mkv");
         if let crate::probe::ProbeResultStream::Video(video) =
             &mut input.video_input.probe_result.streams[0]
@@ -4483,8 +4501,12 @@ mod tests {
             FfmpegCapabilities, KnownEncoder, KnownHardwareAccel, KnownVideoFilter,
         };
 
+        // isolate the -shortest gate from the Windows D3D11 fixed-pool fallback
         let mut qsv_conservative =
-            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities::conservative());
+            FfmpegInfo::software_defaults().with_capabilities(FfmpegCapabilities {
+                qsv_fixed_pool_d3d11_reliable: true,
+                ..FfmpegCapabilities::conservative()
+            });
         qsv_conservative
             .hwaccels
             .insert(KnownHardwareAccel::Qsv.to_string());
@@ -4559,6 +4581,24 @@ mod tests {
         assert_eq!(args_by_input(&args).len(), 1, "{args:?}");
         assert_eq!(shortest_buf_duration(&args), None, "{args:?}");
 
+        let fully_conservative = qsv_conservative
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let mut input = multichannel_ac3_input("main.mkv");
+        input.audio_input.probe_result.format_name = Some(String::from("matroska,webm"));
+        let mut output = stereo_output();
+        output.accel = Some(fixed_qsv());
+        let mut pipeline = Pipeline::full(&fully_conservative, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        assert_eq!(
+            arg_value(&pipeline.args(), "-vcodec"),
+            Some(if cfg!(target_os = "windows") {
+                "libx264"
+            } else {
+                "h264_qsv"
+            })
+        );
+
         let mut dyn_qsv = qsv_with_runtime((2, 9));
         if let HardwareAccel::Qsv(ref mut q) = dyn_qsv {
             q.capabilities
@@ -4631,5 +4671,743 @@ mod tests {
         // h264_metadata is unaffected by 0027
         let hdr_h264 = run(true, EncodeFormat::H264, 8);
         assert_eq!(arg_value(&hdr_h264, "-vcodec"), Some("h264_amf"));
+    }
+
+    #[test]
+    fn conservative_qsv_mpeg2_falls_back_to_software_while_pinned_keeps_qsv() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+
+        let mut qsv_info = FfmpegInfo::software_defaults();
+        qsv_info
+            .hwaccels
+            .insert(crate::ffmpeg_info::KnownHardwareAccel::Qsv.to_string());
+        qsv_info.encoders.insert(String::from("h264_qsv"));
+        qsv_info.encoders.insert(String::from("hevc_qsv"));
+        qsv_info.encoders.insert(String::from("mpeg2_qsv"));
+        qsv_info.video_filters.insert(String::from("vpp_qsv"));
+
+        let make_mpeg2_input = || {
+            let mut input = multichannel_ac3_input("dvd.mkv");
+            for probe in [
+                &mut input.video_input.probe_result,
+                &mut input.audio_input.probe_result,
+            ] {
+                if let crate::probe::ProbeResultStream::Video(video) = &mut probe.streams[0] {
+                    video.codec = "mpeg2video".to_owned();
+                    video.pix_fmt = "yuv420p".to_owned();
+                }
+            }
+            input
+        };
+
+        let make_qsv = |mpeg2_decode: bool| {
+            let mut capabilities = crate::capabilities::qsv::QsvCapabilities {
+                supported_decoders: Default::default(),
+                supported_encoders: Default::default(),
+                upload_formats: Default::default(),
+                convert_pairs: Default::default(),
+                vpp_filters: Default::default(),
+                rotation_formats: Default::default(),
+                composite_pairs: Default::default(),
+                runtime_api: Some((2, 17)),
+            };
+            if mpeg2_decode {
+                capabilities
+                    .supported_decoders
+                    .insert(VideoFormat::Mpeg2Video, vec![8]);
+            }
+            capabilities
+                .supported_encoders
+                .insert(VideoFormat::H264, vec![8]);
+            capabilities
+                .supported_encoders
+                .insert(VideoFormat::Hevc, vec![8]);
+            capabilities
+                .supported_encoders
+                .insert(VideoFormat::Mpeg2Video, vec![8]);
+            HardwareAccel::Qsv(crate::accel::qsv::Qsv { capabilities })
+        };
+
+        let run_case = |info: &FfmpegInfo, mpeg2_decode: bool, format: EncodeFormat, copy: bool| {
+            let mut output = stereo_output();
+            output.accel = Some(make_qsv(mpeg2_decode));
+            output.video.transcode.format = format;
+            if copy {
+                output.video.copy = Some(crate::output_settings::CopyPolicy {
+                    formats: vec![VideoFormat::Mpeg2Video],
+                });
+            }
+            let mut pipeline = Pipeline::full(info, make_mpeg2_input(), output).unwrap();
+            pipeline.optimize().unwrap();
+            pipeline.args()
+        };
+
+        let conservative = qsv_info
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let pinned = qsv_info.with_capabilities(FfmpegCapabilities::all());
+
+        for (format, expected) in [
+            (EncodeFormat::H264, "libx264"),
+            (EncodeFormat::Hevc, "libx265"),
+            (EncodeFormat::Mpeg2Video, "mpeg2video"),
+        ] {
+            let args = run_case(&conservative, true, format, false);
+            assert_eq!(arg_value(&args, "-vcodec"), Some(expected), "{args:?}");
+            assert_eq!(arg_value(&args, "-hwaccel"), None, "{args:?}");
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("vpp_qsv") || a.contains("hwupload")),
+                "{args:?}"
+            );
+        }
+
+        for (format, expected) in [
+            (EncodeFormat::H264, "h264_qsv"),
+            (EncodeFormat::Hevc, "hevc_qsv"),
+        ] {
+            let args = run_case(&pinned, true, format, false);
+            assert_eq!(arg_value(&args, "-vcodec"), Some(expected), "{args:?}");
+            assert_eq!(arg_value(&args, "-hwaccel"), Some("qsv"), "{args:?}");
+        }
+
+        for (format, expected) in [
+            (EncodeFormat::H264, "libx264"),
+            (EncodeFormat::Hevc, "libx265"),
+            (EncodeFormat::Mpeg2Video, "mpeg2video"),
+        ] {
+            let args = run_case(&pinned, false, format, false);
+            assert_eq!(arg_value(&args, "-vcodec"), Some(expected), "{args:?}");
+            assert_eq!(arg_value(&args, "-hwaccel"), None, "{args:?}");
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("vpp_qsv") || a.contains("hwupload")),
+                "{args:?}"
+            );
+        }
+
+        for (info, mpeg2_decode) in [(&pinned, false), (&conservative, true)] {
+            let args = run_case(info, mpeg2_decode, EncodeFormat::H264, true);
+            assert_eq!(arg_value(&args, "-vcodec"), Some("copy"), "{args:?}");
+            assert_eq!(arg_value(&args, "-hwaccel"), None, "{args:?}");
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("vpp_qsv") || a.contains("hwupload")),
+                "{args:?}"
+            );
+        }
+    }
+
+    struct PipelineExpectation {
+        hwaccel: Option<&'static str>,
+        encoder: &'static str,
+        required_filters: &'static [&'static str],
+        forbidden_filters: &'static [&'static str],
+    }
+
+    fn assert_pipeline_expectation(label: &str, args: &ArgVec, expected: &PipelineExpectation) {
+        assert_eq!(
+            arg_value(args, "-hwaccel"),
+            expected.hwaccel,
+            "{label}: unexpected -hwaccel in {args:?}"
+        );
+        assert_eq!(
+            arg_value(args, "-vcodec"),
+            Some(expected.encoder),
+            "{label}: unexpected -vcodec in {args:?}"
+        );
+        let filter_graph = args
+            .windows(2)
+            .filter(|w| w[0] == "-filter_complex" || w[0] == "-vf")
+            .map(|w| w[1].as_ref())
+            .collect::<Vec<_>>()
+            .join(";");
+        for required in expected.required_filters {
+            assert!(
+                filter_graph.contains(required),
+                "{label}: expected filter `{required}` in `{filter_graph}` (args={args:?})"
+            );
+        }
+        for forbidden in expected.forbidden_filters {
+            assert!(
+                !filter_graph.contains(forbidden),
+                "{label}: unexpected filter `{forbidden}` in `{filter_graph}` (args={args:?})"
+            );
+        }
+    }
+
+    fn run_optimized(
+        ffmpeg_info: &FfmpegInfo,
+        input: InputSettings,
+        output: OutputSettings,
+    ) -> ArgVec {
+        let mut pipeline = Pipeline::full(ffmpeg_info, input, output).unwrap();
+        pipeline.optimize().unwrap();
+        pipeline.args()
+    }
+
+    #[test]
+    fn explicit_acceleration_expectations_are_independent_of_selection() {
+        use std::collections::{HashMap, HashSet};
+
+        use crate::accel::amf::Amf;
+        use crate::accel::vaapi::Vaapi;
+        use crate::capabilities::amf::{
+            AmfCapabilities, AmfDevice, AmfEncoderCapability, AmfSurfaceFormat,
+        };
+        use crate::capabilities::opencl::OpenCLCapabilities;
+        use crate::capabilities::vaapi::{AmdEncodeEngine, VaapiCapabilities};
+        use crate::ffmpeg_info::{FfmpegCapabilities, KnownVideoFilter};
+        use crate::output_settings::{AudioLoudnessSettings, CopyPolicy};
+        use crate::probe::ProbeResultColorParams;
+        use libva_sys::{
+            VA_ENTRYPOINT_ENC_SLICE, VA_ENTRYPOINT_VLD, VA_FOURCC_NV12, VA_PROFILE_H264_HIGH,
+            VA_PROFILE_H264_MAIN, VA_PROFILE_HEVC_MAIN,
+        };
+
+        let resize_output = |accel: HardwareAccel, format: EncodeFormat| {
+            let mut output = stereo_output();
+            output.accel = Some(accel);
+            output.video.transcode.format = format;
+            output.video.transcode.size = Some(FrameSize {
+                width: 1280,
+                height: 720,
+            });
+            output
+        };
+
+        let stream_with = |codec: &str, pix_fmt: &str, hdr: bool| {
+            let mut input = multichannel_ac3_input("source.mkv");
+            for probe in [
+                &mut input.video_input.probe_result,
+                &mut input.audio_input.probe_result,
+            ] {
+                if let ProbeResultStream::Video(v) = &mut probe.streams[0] {
+                    v.codec = String::from(codec);
+                    v.pix_fmt = String::from(pix_fmt);
+                    v.width = Some(1920);
+                    v.height = Some(1080);
+                    if hdr {
+                        v.color_params = ProbeResultColorParams {
+                            color_range: Some(String::from("tv")),
+                            color_space: Some(String::from("bt2020nc")),
+                            color_transfer: Some(String::from("smpte2084")),
+                            color_primaries: Some(String::from("bt2020")),
+                            has_hdr10_metadata: true,
+                        };
+                    }
+                }
+            }
+            input
+        };
+
+        let mut qsv_info = ffmpeg_info_with(
+            &["libx264", "libx265", "h264_qsv", "hevc_qsv", "aac"],
+            &[KnownVideoFilter::VppQsv, KnownVideoFilter::OverlayQsv],
+        );
+        qsv_info.hwaccels.insert(String::from("qsv"));
+
+        let modern_qsv = || {
+            let mut qsv = qsv_with_runtime((2, 13));
+            if let HardwareAccel::Qsv(q) = &mut qsv {
+                q.capabilities
+                    .supported_decoders
+                    .insert(VideoFormat::H264, vec![8]);
+                q.capabilities
+                    .supported_decoders
+                    .insert(VideoFormat::Mpeg2Video, vec![8]);
+                q.capabilities
+                    .supported_encoders
+                    .insert(VideoFormat::H264, vec![8]);
+                q.capabilities
+                    .upload_formats
+                    .insert(crate::capabilities::qsv::QsvFourCC(
+                        libvpl_sys::MFX_FOURCC_NV12,
+                    ));
+            }
+            qsv
+        };
+
+        let qsv_full = qsv_info
+            .clone()
+            .with_capabilities(FfmpegCapabilities::all());
+        let qsv_conservative = qsv_info
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let (qsv_decode_only_caps, _) = FfmpegCapabilities::from_names(["qsv_decode_reliable"]);
+        let qsv_decode_only = qsv_info.clone().with_capabilities(qsv_decode_only_caps);
+
+        assert_pipeline_expectation(
+            "modern QSV H.264 full",
+            &run_optimized(
+                &qsv_full,
+                stream_with("h264", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &["hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "modern QSV H.264 conservative",
+            &run_optimized(
+                &qsv_conservative,
+                stream_with("h264", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "h264_qsv",
+                required_filters: &["hwupload", "vpp_qsv="],
+                forbidden_filters: &[],
+            },
+        );
+        assert_pipeline_expectation(
+            "modern QSV H.264 partial (qsv_decode_reliable)",
+            &run_optimized(
+                &qsv_decode_only,
+                stream_with("h264", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &["hwupload"],
+            },
+        );
+
+        let mut qsv_missing_enc = qsv_full.clone();
+        qsv_missing_enc.encoders.remove("h264_qsv");
+        assert_pipeline_expectation(
+            "modern QSV H.264 missing h264_qsv encoder",
+            &run_optimized(
+                &qsv_missing_enc,
+                stream_with("h264", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "libx264",
+                required_filters: &["hwdownload"],
+                forbidden_filters: &[],
+            },
+        );
+
+        let mut qsv_missing_vpp = qsv_conservative.clone();
+        qsv_missing_vpp.video_filters.remove("vpp_qsv");
+        assert_pipeline_expectation(
+            "modern QSV H.264 missing vpp_qsv",
+            &run_optimized(
+                &qsv_missing_vpp,
+                stream_with("h264", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "h264_qsv",
+                required_filters: &["scale=", "hwupload"],
+                forbidden_filters: &["vpp_qsv"],
+            },
+        );
+
+        assert_pipeline_expectation(
+            "conservative QSV MPEG-2 transcode",
+            &run_optimized(
+                &qsv_conservative,
+                stream_with("mpeg2video", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "libx264",
+                required_filters: &["scale="],
+                forbidden_filters: &["vpp_qsv", "overlay_qsv", "hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "partial QSV MPEG-2 (qsv_decode_reliable)",
+            &run_optimized(
+                &qsv_decode_only,
+                stream_with("mpeg2video", "yuv420p", false),
+                resize_output(modern_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &[],
+            },
+        );
+        let mut mpeg2_copy_output = stereo_output();
+        mpeg2_copy_output.accel = Some(modern_qsv());
+        mpeg2_copy_output.video.copy = Some(CopyPolicy {
+            formats: vec![VideoFormat::Mpeg2Video],
+        });
+        assert_pipeline_expectation(
+            "conservative QSV MPEG-2 stream copy",
+            &run_optimized(
+                &qsv_conservative,
+                stream_with("mpeg2video", "yuv420p", false),
+                mpeg2_copy_output,
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "copy",
+                required_filters: &[],
+                forbidden_filters: &["vpp_qsv", "hwupload"],
+            },
+        );
+
+        let fixed_qsv = || {
+            let mut qsv = qsv_with_runtime((1, 35));
+            if let HardwareAccel::Qsv(q) = &mut qsv {
+                q.capabilities
+                    .supported_decoders
+                    .insert(VideoFormat::H264, vec![8]);
+                q.capabilities
+                    .supported_encoders
+                    .insert(VideoFormat::H264, vec![8]);
+            }
+            qsv
+        };
+        let (fixed_pool_ok_caps, _) = FfmpegCapabilities::from_names([
+            "shortest_schedules_separate_inputs",
+            "qsv_fixed_pool_d3d11_reliable",
+            "qsv_decode_reliable",
+        ]);
+        let qsv_fixed_ok = qsv_info.clone().with_capabilities(fixed_pool_ok_caps);
+
+        let silent_input = || {
+            let mut input = stream_with("h264", "yuv420p", false);
+            input
+                .audio_input
+                .probe_result
+                .streams
+                .retain(|s| !matches!(s, ProbeResultStream::Audio(_)));
+            input
+        };
+        assert_pipeline_expectation(
+            "fixed-pool QSV silence conservative",
+            &run_optimized(
+                &qsv_conservative,
+                silent_input(),
+                resize_output(fixed_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "libx264",
+                required_filters: &["scale="],
+                forbidden_filters: &["vpp_qsv", "hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "fixed-pool QSV silence partial (shortest_schedules_separate_inputs)",
+            &run_optimized(
+                &qsv_fixed_ok,
+                silent_input(),
+                resize_output(fixed_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &[],
+            },
+        );
+
+        let sep_audio = || {
+            separate_audio_input(
+                InputSource::Local(crate::input::LocalInputSource {
+                    path: String::from("track.flac"),
+                }),
+                Duration::ZERO,
+            )
+        };
+        assert_pipeline_expectation(
+            "fixed-pool QSV separate audio conservative",
+            &run_optimized(
+                &qsv_conservative,
+                sep_audio(),
+                resize_output(fixed_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "libx264",
+                required_filters: &["scale="],
+                forbidden_filters: &["vpp_qsv", "hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "fixed-pool QSV separate audio partial",
+            &run_optimized(
+                &qsv_fixed_ok,
+                sep_audio(),
+                resize_output(fixed_qsv(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &[],
+            },
+        );
+
+        let loudnorm_output = || {
+            let mut output = resize_output(fixed_qsv(), EncodeFormat::H264);
+            output.audio.transcode.loudness = Some(AudioLoudnessSettings::default());
+            output
+        };
+        assert_pipeline_expectation(
+            "fixed-pool QSV loudnorm conservative",
+            &run_optimized(
+                &qsv_conservative,
+                stream_with("h264", "yuv420p", false),
+                loudnorm_output(),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "libx264",
+                required_filters: &["scale="],
+                forbidden_filters: &["vpp_qsv", "hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "fixed-pool QSV loudnorm partial",
+            &run_optimized(
+                &qsv_fixed_ok,
+                stream_with("h264", "yuv420p", false),
+                loudnorm_output(),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("qsv"),
+                encoder: "h264_qsv",
+                required_filters: &["vpp_qsv="],
+                forbidden_filters: &[],
+            },
+        );
+
+        let amf_device = || {
+            let vpp: HashSet<AmfSurfaceFormat> = [
+                AmfSurfaceFormat(libamf_sys::AMF_SURFACE_NV12),
+                AmfSurfaceFormat(libamf_sys::AMF_SURFACE_BGRA),
+            ]
+            .into();
+            HardwareAccel::Amf(Amf {
+                capabilities: AmfCapabilities {
+                    supported_decoders: HashMap::from([
+                        (VideoFormat::H264, vec![8]),
+                        (VideoFormat::Hevc, vec![8, 10]),
+                    ]),
+                    supported_encoders: HashMap::from([
+                        (
+                            VideoFormat::H264,
+                            AmfEncoderCapability {
+                                bit_depths: vec![8],
+                                b_frames: false,
+                                max_profile: Some(100),
+                                max_level: Some(52),
+                            },
+                        ),
+                        (
+                            VideoFormat::Hevc,
+                            AmfEncoderCapability {
+                                bit_depths: vec![8, 10],
+                                b_frames: false,
+                                max_profile: Some(2),
+                                max_level: Some(186),
+                            },
+                        ),
+                    ]),
+                    vpp_input_formats: vpp.clone(),
+                    vpp_output_formats: vpp,
+                    runtime_version: Some((1, 4, 37, 0)),
+                    device: Some(AmfDevice::Dx11),
+                    adapter: None,
+                },
+            })
+        };
+        let mut amf_info = ffmpeg_info_with(
+            &["libx264", "libx265", "h264_amf", "hevc_amf", "aac"],
+            &[
+                KnownVideoFilter::VppAmf,
+                KnownVideoFilter::OverlayAmf,
+                KnownVideoFilter::Zscale,
+                KnownVideoFilter::Tonemap,
+            ],
+        );
+        amf_info.hwaccels.insert(String::from("amf"));
+        amf_info.decoders.insert(String::from("h264_amf"));
+        amf_info.decoders.insert(String::from("hevc_amf"));
+
+        let amf_conservative = amf_info
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let (amf_decode_only_caps, _) = FfmpegCapabilities::from_names(["amf_decode_reliable"]);
+        let amf_decode_only = amf_info.clone().with_capabilities(amf_decode_only_caps);
+        let (amf_vpp_only_caps, _) = FfmpegCapabilities::from_names(["amf_vpp_reliable"]);
+        let amf_vpp_only = amf_info.clone().with_capabilities(amf_vpp_only_caps);
+        let (amf_hevc_meta_caps, _) =
+            FfmpegCapabilities::from_names(["amf_hevc_metadata_reliable"]);
+        let amf_hevc_meta = amf_info.clone().with_capabilities(amf_hevc_meta_caps);
+
+        assert_pipeline_expectation(
+            "conservative AMF H.264",
+            &run_optimized(
+                &amf_conservative,
+                stream_with("h264", "yuv420p", false),
+                resize_output(amf_device(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "h264_amf",
+                required_filters: &["scale=", "hwupload"],
+                forbidden_filters: &["vpp_amf", "pad_amf", "overlay_amf"],
+            },
+        );
+        assert_pipeline_expectation(
+            "conservative AMF SDR HEVC (no metadata BSF)",
+            &run_optimized(
+                &amf_conservative,
+                stream_with("hevc", "yuv420p", false),
+                resize_output(amf_device(), EncodeFormat::Hevc),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "hevc_amf",
+                required_filters: &["scale=", "hwupload"],
+                forbidden_filters: &["vpp_amf"],
+            },
+        );
+        assert_pipeline_expectation(
+            "conservative AMF HDR HEVC (metadata BSF active -> libx265)",
+            &run_optimized(
+                &amf_conservative,
+                stream_with("hevc", "yuv420p10le", true),
+                resize_output(amf_device(), EncodeFormat::Hevc),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "libx265",
+                required_filters: &["tonemap="],
+                forbidden_filters: &["vpp_amf", "hwupload"],
+            },
+        );
+        assert_pipeline_expectation(
+            "partial AMF (amf_decode_reliable only)",
+            &run_optimized(
+                &amf_decode_only,
+                stream_with("h264", "yuv420p", false),
+                resize_output(amf_device(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("amf"),
+                encoder: "h264_amf",
+                required_filters: &["hwdownload", "scale=", "hwupload"],
+                forbidden_filters: &["vpp_amf"],
+            },
+        );
+        assert_pipeline_expectation(
+            "partial AMF (amf_vpp_reliable only)",
+            &run_optimized(
+                &amf_vpp_only,
+                stream_with("h264", "yuv420p", false),
+                resize_output(amf_device(), EncodeFormat::H264),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "h264_amf",
+                required_filters: &["hwupload", "vpp_amf="],
+                forbidden_filters: &[],
+            },
+        );
+        assert_pipeline_expectation(
+            "partial AMF (amf_hevc_metadata_reliable only) HDR HEVC",
+            &run_optimized(
+                &amf_hevc_meta,
+                stream_with("hevc", "yuv420p10le", true),
+                resize_output(amf_device(), EncodeFormat::Hevc),
+            ),
+            &PipelineExpectation {
+                hwaccel: None,
+                encoder: "hevc_amf",
+                required_filters: &["tonemap=", "hwupload"],
+                forbidden_filters: &["vpp_amf"],
+            },
+        );
+
+        let mesa_vaapi = || {
+            HardwareAccel::Vaapi(Vaapi {
+                device: String::from("/dev/dri/renderD128"),
+                driver: None,
+                capabilities: VaapiCapabilities {
+                    vendor: String::from("Mesa Gallium driver 24.2.0 for AMD Radeon (radeonsi)"),
+                    supported: HashSet::from([
+                        (VA_PROFILE_H264_HIGH, VA_ENTRYPOINT_VLD),
+                        (VA_PROFILE_H264_MAIN, VA_ENTRYPOINT_VLD),
+                        (VA_PROFILE_H264_MAIN, VA_ENTRYPOINT_ENC_SLICE),
+                        (VA_PROFILE_HEVC_MAIN, VA_ENTRYPOINT_ENC_SLICE),
+                    ]),
+                    vpp_pixel_formats: HashSet::from([VA_FOURCC_NV12]),
+                    can_hdr_to_sdr_tonemap: Default::default(),
+                    can_hdr_to_hdr_tonemap: Default::default(),
+                    can_overlay: false,
+                    rotation_flags: 0,
+                    rate_control: Default::default(),
+                    amd_encode_engine: Some(AmdEncodeEngine::Vcn),
+                    pci_device_id: None,
+                },
+                opencl_capabilities: OpenCLCapabilities {
+                    va_api_sharing_device_count: 0,
+                },
+                vulkan_capabilities: None,
+                prefer_low_power: false,
+            })
+        };
+        let mut vaapi_info = ffmpeg_info_with(
+            &["libx264", "libx265", "h264_vaapi", "hevc_vaapi", "aac"],
+            &[KnownVideoFilter::ScaleVaapi],
+        );
+        vaapi_info.hwaccels.insert(String::from("vaapi"));
+        let vaapi_conservative = vaapi_info
+            .clone()
+            .with_capabilities(FfmpegCapabilities::conservative());
+        let (vaapi_hevc_caps, _) = FfmpegCapabilities::from_names(["vaapi_hevc_surface_alignment"]);
+        let vaapi_hevc_partial = vaapi_info.clone().with_capabilities(vaapi_hevc_caps);
+
+        assert_pipeline_expectation(
+            "Mesa radeonsi VAAPI HEVC conservative",
+            &run_optimized(
+                &vaapi_conservative,
+                stream_with("h264", "yuv420p", false),
+                resize_output(mesa_vaapi(), EncodeFormat::Hevc),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("vaapi"),
+                encoder: "libx265",
+                required_filters: &["scale_vaapi=", "hwdownload"],
+                forbidden_filters: &[],
+            },
+        );
+        assert_pipeline_expectation(
+            "Mesa radeonsi VAAPI HEVC partial (vaapi_hevc_surface_alignment)",
+            &run_optimized(
+                &vaapi_hevc_partial,
+                stream_with("h264", "yuv420p", false),
+                resize_output(mesa_vaapi(), EncodeFormat::Hevc),
+            ),
+            &PipelineExpectation {
+                hwaccel: Some("vaapi"),
+                encoder: "hevc_vaapi",
+                required_filters: &["scale_vaapi="],
+                forbidden_filters: &["hwdownload"],
+            },
+        );
     }
 }

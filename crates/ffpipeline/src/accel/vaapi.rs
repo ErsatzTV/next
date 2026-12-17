@@ -60,7 +60,8 @@ impl Vaapi {
         ffmpeg_info: &FfmpegInfo,
         output_format: &PixelFormat,
     ) -> bool {
-        self.output_format(output_format) == HwPixelFormat::Nv12
+        ffmpeg_info.capabilities().vaapi_libplacebo_tonemap_safe
+            && self.output_format(output_format) == HwPixelFormat::Nv12
             && self
                 .vulkan_capabilities
                 .as_ref()
@@ -248,7 +249,7 @@ impl HwAccel for Vaapi {
 
     fn codec_for_format(
         &self,
-        _ffmpeg_info: &FfmpegInfo,
+        ffmpeg_info: &FfmpegInfo,
         format: &EncodeFormat,
         bit_depth: u8,
         _video_size: Option<FrameSize>,
@@ -283,6 +284,15 @@ impl HwAccel for Vaapi {
                 })
             }
             EncodeFormat::Hevc => {
+                if !ffmpeg_info.capabilities().vaapi_hevc_surface_alignment
+                    && self.capabilities.is_mesa_radeonsi()
+                {
+                    log::debug!(
+                        "falling back from hevc_vaapi to software on Mesa radeonsi without verified surface alignment"
+                    );
+                    return None;
+                }
+
                 if self.capabilities.hevc_a53cc_hangs() {
                     options.extend(args!["-sei", "-a53_cc"]);
                 }
@@ -981,9 +991,13 @@ mod tests {
         ] {
             let mut vaapi = make_vaapi();
             vaapi.capabilities.vendor = vendor.to_string();
+            let pinned = FfmpegInfo {
+                capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+                ..Default::default()
+            };
             let options = |format| {
                 vaapi
-                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
+                    .codec_for_format(&pinned, &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1008,9 +1022,13 @@ mod tests {
         ] {
             let mut vaapi = make_vaapi();
             vaapi.capabilities.amd_encode_engine = engine;
+            let pinned = FfmpegInfo {
+                capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+                ..Default::default()
+            };
             let options = |format| {
                 vaapi
-                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
+                    .codec_for_format(&pinned, &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1055,9 +1073,13 @@ mod tests {
                 vaapi.capabilities.supported.insert(key);
                 vaapi.capabilities.rate_control.insert(key, rc);
             }
+            let pinned = FfmpegInfo {
+                capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+                ..Default::default()
+            };
             let options = |format| {
                 vaapi
-                    .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
+                    .codec_for_format(&pinned, &format, 8, None, None)
                     .unwrap()
                     .options
                     .join(" ")
@@ -1097,8 +1119,12 @@ mod tests {
             (true, EncodeFormat::Mpeg2Video, "-rc_mode 1"),
         ] {
             vaapi.prefer_low_power = prefer_low_power;
+            let pinned = FfmpegInfo {
+                capabilities: crate::ffmpeg_info::FfmpegCapabilities::all(),
+                ..Default::default()
+            };
             let options = vaapi
-                .codec_for_format(&FfmpegInfo::default(), &format, 8, None, None)
+                .codec_for_format(&pinned, &format, 8, None, None)
                 .unwrap()
                 .options
                 .join(" ");
@@ -1107,5 +1133,42 @@ mod tests {
                 "{format} prefer_low_power={prefer_low_power}"
             );
         }
+    }
+
+    #[test]
+    fn conservative_build_gates_radeonsi_hevc() {
+        use crate::ffmpeg_info::FfmpegCapabilities;
+
+        let conservative = FfmpegInfo::default();
+        let pinned = FfmpegInfo {
+            capabilities: FfmpegCapabilities::all(),
+            ..Default::default()
+        };
+
+        let mut amd = make_vaapi();
+        amd.capabilities.vendor = String::from(
+            "Mesa Gallium driver 26.2.7 for AMD Radeon RX 9060 XT (radeonsi, gfx1200, ACO)",
+        );
+        assert!(
+            amd.codec_for_format(&conservative, &EncodeFormat::Hevc, 8, None, None)
+                .is_none()
+        );
+        assert!(
+            amd.codec_for_format(&pinned, &EncodeFormat::Hevc, 8, None, None)
+                .is_some()
+        );
+        assert!(
+            amd.codec_for_format(&conservative, &EncodeFormat::H264, 8, None, None)
+                .is_some()
+        );
+
+        let mut intel = make_vaapi();
+        intel.capabilities.vendor =
+            String::from("Intel iHD driver for Intel(R) Gen Graphics - 25.3.0 ()");
+        assert!(
+            intel
+                .codec_for_format(&conservative, &EncodeFormat::Hevc, 8, None, None)
+                .is_some()
+        );
     }
 }
