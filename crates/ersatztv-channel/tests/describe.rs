@@ -3,6 +3,7 @@ use std::process::Command;
 
 use ersatztv_channel::describe::Describe;
 use ersatztv_channel::runtime_capability::{AccelStatus, FfmpegProfile, RuntimeCapability};
+#[cfg(unix)]
 use ffpipeline::ffmpeg_info::{FfmpegCapabilities, FfmpegInfo};
 use serde_json::json;
 
