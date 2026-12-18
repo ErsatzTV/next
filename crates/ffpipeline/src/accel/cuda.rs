@@ -196,10 +196,12 @@ impl HwAccel for Cuda {
         _video_size: Option<FrameSize>,
         _video_stream: Option<&ProbeResultVideoStream>,
     ) -> Option<VideoCodec> {
+        // nvenc's default delay (surfaces - 1, 15 with B-frames) pins that many upstream
+        // frames in VRAM; below 2, Pascal 4K HEVC loses throughput
         match format {
             EncodeFormat::H264 => Some(VideoCodec {
                 codec_name: "h264_nvenc",
-                options: Vec::new(),
+                options: args!["-delay", "2"],
                 preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
                 preferred_pixel_format_10bit: Some(PixelFormat::P010),
                 preferred_surface: FrameSurface::Cuda,
@@ -207,7 +209,7 @@ impl HwAccel for Cuda {
             }),
             EncodeFormat::Hevc => Some(VideoCodec {
                 codec_name: "hevc_nvenc",
-                options: args!["-tag:v", "hvc1"],
+                options: args!["-delay", "2", "-tag:v", "hvc1"],
                 preferred_pixel_format_8bit: Some(PixelFormat::Nv12),
                 preferred_pixel_format_10bit: Some(PixelFormat::P010),
                 preferred_surface: FrameSurface::Cuda,

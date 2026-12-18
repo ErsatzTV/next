@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - QSV: transcode MPEG-2 in software when hardware MPEG-2 decode is unavailable
   - Applies on both stock and pinned FFmpeg builds to avoid failures on repeated-field sources
   - 1080i to 1080p software transcoding can fall below realtime on low-power Intel CPUs; use ErsatzTV-ffmpeg or target 720p
+- NVIDIA: lower NVENC frame delay to reduce VRAM usage per stream
 
 ### Fixed
 - Fix high RAM and VRAM usage during transcodes with loudness normalization
