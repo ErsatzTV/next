@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - QSV: fix audio truncation and missing audio on short clips with loudness normalization
 - Fix full-range watermarks shifting contrast on uploaded SDR video with hardware overlays
 - CUDA: fix overlays failing on full-range video decoded in hardware
+- CUDA: reduce VRAM usage by about 40 MiB per stream when frames are uploaded (software decode, watermarks, graphics, subtitles, HDR tone mapping)
 - VideoToolbox: fix crushed blacks and clipped highlights from full-range sources
   - Full-range SDR sources decode in software
 

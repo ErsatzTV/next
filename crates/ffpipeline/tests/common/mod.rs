@@ -1994,9 +1994,9 @@ fn has_hw_overlay(filter_graph: &str) -> bool {
 
 fn main_branch_has_hwupload(filter_graph: &str, accel: Option<&HardwareAccel>) -> bool {
     // CUDA adds a no-op `hwupload` (EnsureHwUpload) even on hardware-decoded input;
-    // a real upload is `hwupload_cuda`.
+    // a real upload derives the CUDA device.
     let needle = match accel {
-        Some(HardwareAccel::Cuda(_)) => "hwupload_cuda",
+        Some(HardwareAccel::Cuda(_)) => "hwupload=derive_device=cuda",
         _ => "hwupload",
     };
     filter_graph

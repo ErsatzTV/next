@@ -530,7 +530,7 @@ impl VideoFilterOp for LibplaceboCuda {
         };
 
         Some(format!(
-            "libplacebo=tonemapping={}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format={}{}{},hwupload_cuda{}{}",
+            "libplacebo=tonemapping={}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format={}{}{},hwupload=derive_device=cuda{}{}",
             self.algorithm.as_deref().unwrap_or("linear"),
             vulkan_format.as_arg(),
             size,
