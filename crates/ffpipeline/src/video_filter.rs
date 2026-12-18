@@ -156,7 +156,9 @@ impl VideoFilterOp for HwUploadFilter {
 
         match &self.target_surface {
             FrameSurface::Amf => Some(format!("{format_filter}hwupload")),
-            FrameSurface::Cuda => Some(format!("{format_filter}hwupload_cuda")),
+            // hwupload_cuda opens its own CUDA context; derive reuses -init_hw_device cuda
+            // (directly, or through vk@nv when the filter device is Vulkan)
+            FrameSurface::Cuda => Some(format!("{format_filter}hwupload=derive_device=cuda")),
             FrameSurface::Rkmpp => Some(format!("{format_filter}hwupload")),
 
             // don't pass extra_hw_frames here; it triggers bugs with filter graph reinit

@@ -1677,7 +1677,7 @@ mod tests {
             sec.contains("setsar=1,format=yuva420p,format=color_ranges=tv,fade="),
             "unexpected secondary: {sec}"
         );
-        assert!(sec.ends_with(",hwupload_cuda[v_s0]"), "{sec}");
+        assert!(sec.ends_with(",hwupload=derive_device=cuda[v_s0]"), "{sec}");
         assert_eq!(sec.matches("color_ranges").count(), 1, "{sec}");
     }
 
@@ -1693,7 +1693,7 @@ mod tests {
 
         assert_eq!(
             sec,
-            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload_cuda[v_s0]"
+            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload=derive_device=cuda[v_s0]"
         );
     }
 
@@ -1714,7 +1714,7 @@ mod tests {
 
         assert_eq!(
             sec,
-            "[1:0]format=yuva420p,format=color_ranges=pc,hwupload_cuda[v_s0]"
+            "[1:0]format=yuva420p,format=color_ranges=pc,hwupload=derive_device=cuda[v_s0]"
         );
     }
 
@@ -1735,7 +1735,7 @@ mod tests {
 
         assert_eq!(
             sec,
-            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload_cuda[v_s0]"
+            "[1:0]format=yuva420p,format=color_ranges=tv,hwupload=derive_device=cuda[v_s0]"
         );
     }
 
@@ -3792,7 +3792,7 @@ mod tests {
     fn resolve_drops_alpha_before_cuda_upload_for_opaque_target() {
         assert_eq!(
             resolve_rgba_upload_to_cuda(PixelFormat::Nv12),
-            vec!["format=nv12", "hwupload_cuda"]
+            vec!["format=nv12", "hwupload=derive_device=cuda"]
         );
     }
 
@@ -3800,7 +3800,7 @@ mod tests {
     fn resolve_keeps_alpha_for_cuda_upload_to_alpha_target() {
         assert_eq!(
             resolve_rgba_upload_to_cuda(PixelFormat::Yuva420p),
-            vec!["format=yuva420p", "hwupload_cuda"]
+            vec!["format=yuva420p", "hwupload=derive_device=cuda"]
         );
     }
 
@@ -3892,7 +3892,7 @@ mod tests {
             vec![
                 "colorchannelmixer=aa=0.5",
                 "format=yuva420p",
-                "hwupload_cuda"
+                "hwupload=derive_device=cuda"
             ]
         );
     }
