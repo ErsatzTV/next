@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - CUDA: reduce VRAM usage by about 40 MiB per stream when frames are uploaded (software decode, watermarks, graphics, subtitles, HDR tone mapping)
 - VideoToolbox: fix crushed blacks and clipped highlights from full-range sources
   - Full-range SDR sources decode in software
+- Fix live HLS sources freezing on the first frame or producing no output
 
 ## [0.2.11] - 2026-12-11
 ### Added
